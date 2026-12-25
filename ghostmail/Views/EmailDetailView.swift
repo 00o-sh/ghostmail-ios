@@ -5,6 +5,7 @@ import UIKit
 struct EmailDetailView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var cloudflareClient: CloudflareClient
     @State private var isEditing = false
     @State private var isLoading = false
@@ -16,6 +17,11 @@ struct EmailDetailView: View {
     @State private var isLoadingIcon = false
     @Bindable private var email: EmailAlias
     @Binding var needsRefresh: Bool
+    /// Set when this view is the root of the split view's detail column, where
+    /// `dismiss()` has nothing to pop. It clears the selection instead, which returns
+    /// to the list when the split view is collapsed and shows the placeholder when not.
+    /// Left nil when pushed from the statistics screens, where `dismiss()` is correct.
+    private let onFinish: (() -> Void)?
     @AppStorage("themePreference") private var themePreferenceRaw: String = "Auto"
     
     // Use @State for temporary edits
@@ -24,7 +30,7 @@ struct EmailDetailView: View {
     @State private var tempIsEnabled: Bool
     @State private var tempForwardTo: String
     @State private var tempUsername: String = ""
-    @State private var tempIsForwarding: Bool  // true = forward, false = drop
+    @State private var tempActionType: EmailRuleActionType
     @State private var availableForwardingAddresses: [String] = []
     
     @State private var showDeleteConfirmation = false
@@ -35,14 +41,15 @@ struct EmailDetailView: View {
     @State private var showStatisticsDetail = false
     @State private var showEmailCompose = false
     
-    init(email: EmailAlias, needsRefresh: Binding<Bool>) {
+    init(email: EmailAlias, needsRefresh: Binding<Bool>, onFinish: (() -> Void)? = nil) {
         self.email = email
         self._needsRefresh = needsRefresh
+        self.onFinish = onFinish
         _tempWebsite = State(initialValue: email.website)
         _tempNotes = State(initialValue: email.notes)
         _tempIsEnabled = State(initialValue: email.isEnabled)
         _tempForwardTo = State(initialValue: email.forwardTo)
-        _tempIsForwarding = State(initialValue: email.actionType == .forward)
+        _tempActionType = State(initialValue: email.actionType)
         
         
         // Extract username from email address
@@ -88,6 +95,14 @@ struct EmailDetailView: View {
         return formatter.string(from: created)
     }
     
+    private func actionTypeLabel(for actionType: EmailRuleActionType) -> String {
+        switch actionType {
+        case .forward: return "Forward"
+        case .drop: return "Drop"
+        case .reject: return "Reject"
+        }
+    }
+    
     private func showToastWithTimer(_ text: String) {
         // Cancel any existing timer
         toastWorkItem?.cancel()
@@ -108,10 +123,20 @@ struct EmailDetailView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: workItem)
     }
     
-    private func copyToClipboard(_ text: String) {
+    /// Copies `text` to the system pasteboard.
+    ///
+    /// When `isSensitive == true`, uses `Pasteboard.copySensitive` so the value
+    /// is local-only (no Universal Clipboard) and auto-clears after 60 seconds.
+    /// Use that for forward-to addresses and notes; the alias address itself
+    /// is intended to be pasted into another app, so it stays a normal copy.
+    private func copyToClipboard(_ text: String, isSensitive: Bool = false) {
         let generator = UIImpactFeedbackGenerator(style: .heavy)
         generator.impactOccurred()
-        UIPasteboard.general.string = text
+        if isSensitive {
+            Pasteboard.copySensitive(text)
+        } else {
+            UIPasteboard.general.string = text
+        }
         showToastWithTimer(text)
     }
 
@@ -246,7 +271,7 @@ struct EmailDetailView: View {
                                 .buttonBorderShape(.capsule)
                                 .tint(.accentColor)
                                 
-                                if SMTPService.shared.hasSettings() {
+                                if SMTPService.shared.loadSettings()?.isValid == true {
                                     Button {
                                         showEmailCompose = true
                                     } label: {
@@ -332,7 +357,7 @@ struct EmailDetailView: View {
                     VStack(spacing: 16) {
                         // Destination section - always show, but display DROP/REJECT for non-forward actions
                         DetailSection(title: "Destination") {
-                            if isEditing {
+                            if isEditing && tempActionType == .forward {
                                 if !availableForwardingAddresses.isEmpty {
                                     Picker("Forward to", selection: $tempForwardTo) {
                                         ForEach(availableForwardingAddresses, id: \.self) { address in
@@ -359,8 +384,8 @@ struct EmailDetailView: View {
                                         .foregroundStyle(.secondary)
                                 }
                             } else {
-                                // Read-only mode: show forwarding address or DROP/REJECT
-                                switch email.actionType {
+                                // Show forwarding address or DROP/REJECT
+                                switch isEditing ? tempActionType : email.actionType {
                                 case .forward:
                                     Text(email.forwardTo.isEmpty ? "Not specified" : email.forwardTo)
                                         .foregroundStyle(.secondary)
@@ -387,13 +412,13 @@ struct EmailDetailView: View {
                         .onLongPressGesture {
                             // Only copy if forwarding and has a destination
                             if !isEditing && email.actionType == .forward && !email.forwardTo.isEmpty {
-                                copyToClipboard(email.forwardTo)
+                                copyToClipboard(email.forwardTo, isSensitive: true)
                             }
                         }
                         .contextMenu {
                             if !isEditing && email.actionType == .forward && !email.forwardTo.isEmpty {
                                 Button {
-                                    copyToClipboard(email.forwardTo)
+                                    copyToClipboard(email.forwardTo, isSensitive: true)
                                 } label: {
                                     Label("Copy Destination", systemImage: "doc.on.doc")
                                 }
@@ -456,7 +481,7 @@ struct EmailDetailView: View {
                                 .contextMenu {
                                     Button {
                                         if !email.notes.isEmpty {
-                                            copyToClipboard(email.notes)
+                                            copyToClipboard(email.notes, isSensitive: true)
                                         }
                                     } label: {
                                         Text("Copy Notes")
@@ -472,8 +497,12 @@ struct EmailDetailView: View {
                                 Toggle("Enabled", isOn: $tempIsEnabled)
                                     .tint(.accentColor)
                                 
-                                Toggle("Forward email", isOn: $tempIsForwarding)
-                                    .tint(.accentColor)
+                                Picker("Action", selection: $tempActionType) {
+                                    Text("Forward").tag(EmailRuleActionType.forward)
+                                    Text("Drop").tag(EmailRuleActionType.drop)
+                                    Text("Reject").tag(EmailRuleActionType.reject)
+                                }
+                                .pickerStyle(.menu)
                             } else {
                                 HStack {
                                     Text("Enabled")
@@ -485,12 +514,11 @@ struct EmailDetailView: View {
                                 }
                                 
                                 HStack {
-                                    Text("Forward email")
+                                    Text("Action")
                                         .foregroundStyle(.secondary)
                                     Spacer()
-                                    Toggle("", isOn: .constant(email.actionType == .forward))
-                                        .disabled(true)
-                                        .tint(.accentColor)
+                                    Text(actionTypeLabel(for: email.actionType))
+                                        .foregroundStyle(.secondary)
                                 }
                             }
                         }
@@ -526,6 +554,10 @@ struct EmailDetailView: View {
                     }
                     .padding(.horizontal)
                 }
+                // Keep the cards at a readable width on wide displays (unfolded iPhone Duo,
+                // iPad, wide Split View windows) and center them; a no-op on narrow ones.
+                .frame(maxWidth: 700)
+                .frame(maxWidth: .infinity)
             }
             .refreshable {
                 // Refresh statistics (bypass cache for fresh data)
@@ -679,9 +711,10 @@ struct EmailDetailView: View {
         }
         
         // Try to load from cache first for instant display
-        if useCache, let cached = StatisticsCache.shared.loadForEmail(email.emailAddress) {
+        if useCache, let cached = await StatisticsCache.shared.loadAsync() {
+            let statistic = cached.statistics.first { $0.emailAddress == email.emailAddress }
             await MainActor.run {
-                self.emailStatistic = cached.statistic
+                self.emailStatistic = statistic
             }
             
             // If cache is fresh (< 24 hours), we're done
@@ -700,7 +733,7 @@ struct EmailDetailView: View {
             // This benefits both the list view and other detail views
             if !allStats.isEmpty {
                 // Merge with existing cache to preserve data from other zones
-                if let existingCache = StatisticsCache.shared.load() {
+                if let existingCache = await StatisticsCache.shared.loadAsync() {
                     // Remove old stats for this zone and add new ones
                     let otherZoneStats = existingCache.statistics.filter { stat in
                         !allStats.contains { $0.emailAddress == stat.emailAddress }
@@ -719,7 +752,7 @@ struct EmailDetailView: View {
                 self.isLoadingStatistics = false
             }
         } catch {
-            print("Error loading statistics for \(email.emailAddress): \(error)")
+            debugLog("Error loading statistics for \(email.emailAddress): \(error)")
             await MainActor.run {
                 self.emailStatistic = nil
                 self.isLoadingStatistics = false
@@ -740,7 +773,11 @@ struct EmailDetailView: View {
                 modelContext.delete(email)
                 try modelContext.save()
                 needsRefresh = true
-                dismiss()
+                finish(afterSave: false)
+            } else {
+                // No Cloudflare rule reference (e.g. partial sync) — tell the user
+                // instead of silently doing nothing
+                throw CloudflareClient.CloudflareError(message: "This alias has no Cloudflare rule reference yet. Pull to refresh the list and try again.")
             }
         } catch {
             self.error = error
@@ -754,48 +791,32 @@ struct EmailDetailView: View {
         isLoading = true
         
         do {
-            print("Saving changes for email: \(email.emailAddress)")
-            print("Website: '\(tempWebsite)' -> '\(email.website)'")
-            print("Notes: '\(tempNotes)' -> '\(email.notes)'")
+            debugLog("Saving changes for email: \(email.emailAddress)")
+            debugLog("Website: '\(tempWebsite)' -> '\(email.website)'")
+            debugLog("Notes: '\(tempNotes)' -> '\(email.notes)'")
             
-            // Determine the action type based on the Forward toggle
-            let newActionType: EmailRuleActionType = tempIsForwarding ? .forward : .drop
+            let newActionType = tempActionType
             
-            // Update the model with temporary values
-            email.emailAddress = fullEmailAddress
-            email.website = tempWebsite
-            email.notes = tempNotes
-            email.isEnabled = tempIsEnabled
-            email.forwardTo = tempIsForwarding ? tempForwardTo : ""  // Clear forward address if dropping
-            email.actionType = newActionType
-            
-            // Ensure user identifier is set for CloudKit sync
-            if email.userIdentifier.isEmpty {
-                email.userIdentifier = UserDefaults.standard.string(forKey: "userIdentifier") ?? UUID().uuidString
-                print("Set user identifier for email: \(email.userIdentifier)")
-            }
-            
-            // Ensure we have a valid zone for this alias and a verified forwarding address within that zone
-            // Only validate forwarding address if we're forwarding
-            if tempIsForwarding, let z = aliasZone {
-                // If zone-specific list is empty, fetch to validate
-                if availableForwardingAddresses.isEmpty {
-                    let set = try await cloudflareClient.fetchForwardingAddresses(accountId: z.accountId, token: z.apiToken)
-                    availableForwardingAddresses = Array(set).sorted()
+            // Validate BEFORE touching the model or calling the API, so a failure
+            // leaves both local data and the user's entered values untouched
+            if newActionType == .forward {
+                guard !tempForwardTo.isEmpty else {
+                    throw CloudflareClient.CloudflareError(message: "Please choose a forwarding address.")
                 }
-                guard tempForwardTo.isEmpty || availableForwardingAddresses.contains(tempForwardTo) else {
-                    throw CloudflareClient.CloudflareError(message: "Selected forwarding address isn't verified for this domain's account.")
-                }
-                // Correct legacy zoneId if needed
-                if email.zoneId != z.zoneId {
-                    email.zoneId = z.zoneId
+                if let z = aliasZone {
+                    // If zone-specific list is empty, fetch to validate
+                    if availableForwardingAddresses.isEmpty {
+                        let set = try await cloudflareClient.fetchForwardingAddresses(accountId: z.accountId, token: z.apiToken)
+                        availableForwardingAddresses = Array(set).sorted()
+                    }
+                    guard availableForwardingAddresses.contains(tempForwardTo) else {
+                        throw CloudflareClient.CloudflareError(message: "Selected forwarding address isn't verified for this domain's account.")
+                    }
                 }
             }
-
-            // Save to SwiftData
-            try modelContext.save()
             
-            // Update Cloudflare with email-related changes, enabled state, and action type
+            // Update Cloudflare FIRST — if the API call fails, the local record
+            // stays consistent with the server instead of holding unsynced changes
             if let tag = email.cloudflareTag {
                 if let z = aliasZone {
                     try await cloudflareClient.updateEmailRule(
@@ -816,26 +837,61 @@ struct EmailDetailView: View {
                     )
                 }
             }
+            
+            // API succeeded — now update the model with the temporary values
+            email.emailAddress = fullEmailAddress
+            email.website = tempWebsite
+            email.notes = tempNotes
+            email.isEnabled = tempIsEnabled
+            email.forwardTo = newActionType == .forward ? tempForwardTo : ""
+            email.actionType = newActionType
+            
+            // Ensure user identifier is set for CloudKit sync
+            if email.userIdentifier.isEmpty {
+                email.userIdentifier = UserDefaults.standard.string(forKey: "userIdentifier") ?? UUID().uuidString
+                debugLog("Set user identifier for email: \(email.userIdentifier)")
+            }
+            
+            // Correct legacy zoneId if needed
+            if let z = aliasZone, email.zoneId != z.zoneId {
+                email.zoneId = z.zoneId
+            }
+            
+            // Save to SwiftData
+            try modelContext.save()
+            
             needsRefresh = true
             
-            // Dismiss the view after successful save
-            dismiss()
+            // Leave the screen after a successful save
+            finish(afterSave: true)
         } catch {
-            print("Error saving changes: \(error)")
+            debugLog("Error saving changes: \(error)")
             self.error = error
             self.showError = true
-            
-            // Reset temp values on error
-            let parts = email.emailAddress.split(separator: "@")
-            tempUsername = String(parts[0])
-            tempWebsite = email.website
-            tempNotes = email.notes
-            tempIsEnabled = email.isEnabled
-            tempForwardTo = email.forwardTo
-            tempIsForwarding = email.actionType == .forward
+            // Keep the temp values the user entered so they can correct and retry;
+            // the model was not modified on failure.
         }
         
         isLoading = false
+    }
+    
+    /// Leaves this screen after a successful save or delete.
+    ///
+    /// - Pushed from a statistics screen (`onFinish == nil`): pop with `dismiss()`.
+    /// - Root of the split view's detail column: a delete always clears the selection.
+    ///   After a save, a collapsed split view returns to the list, as the old stack did.
+    ///   When the list is already visible alongside, stay on the saved alias in view
+    ///   mode instead of blanking the detail column.
+    private func finish(afterSave: Bool) {
+        guard let onFinish else {
+            dismiss()
+            return
+        }
+        if afterSave && horizontalSizeClass != .compact {
+            withAnimation { isEditing = false }
+        } else {
+            onFinish()
+        }
     }
     
     private func enterEditMode() {
@@ -845,7 +901,7 @@ struct EmailDetailView: View {
         tempNotes = email.notes
         tempIsEnabled = email.isEnabled
         tempForwardTo = email.forwardTo
-        tempIsForwarding = email.actionType == .forward
+        tempActionType = email.actionType
         isEditing = true
 
         // Load zone-specific forwarding addresses for the edit session

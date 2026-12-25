@@ -36,28 +36,76 @@ class CloudflareClient: ObservableObject {
     private var lastForwardingAddressesFetch: Date = .distantPast
     private let cacheValidityDuration: TimeInterval = 300 // 5 minutes
     
+    // Serializes syncEmailRules across all entry points (app timer, foreground
+    // return, list view refresh) so two syncs never interleave fetch/delete/insert
+    // on the same ModelContext. Only read/written on the main actor.
+    @MainActor private(set) var isSyncing = false
+    
     init(accountId: String = "", zoneId: String = "", apiToken: String = "") {
         // Load stored credentials from Keychain (migrating from UserDefaults if needed)
         let defaults = UserDefaults.standard
         
-        // Check if we need to migrate from UserDefaults to Keychain
+        // Check if we need to migrate from UserDefaults to Keychain. Only drop the
+        // legacy value once the Keychain write succeeded, so a locked keychain
+        // can't cause the only copy of a credential to be discarded.
         if let oldAccountId = defaults.string(forKey: "accountId"), !oldAccountId.isEmpty {
-            KeychainHelper.shared.save(oldAccountId, service: "ghostmail", account: "accountId")
-            defaults.removeObject(forKey: "accountId")
+            if KeychainHelper.shared.save(oldAccountId, service: "ghostmail", account: "accountId") {
+                defaults.removeObject(forKey: "accountId")
+            }
         }
         if let oldZoneId = defaults.string(forKey: "zoneId"), !oldZoneId.isEmpty {
-            KeychainHelper.shared.save(oldZoneId, service: "ghostmail", account: "zoneId")
-            defaults.removeObject(forKey: "zoneId")
+            if KeychainHelper.shared.save(oldZoneId, service: "ghostmail", account: "zoneId") {
+                defaults.removeObject(forKey: "zoneId")
+            }
         }
         if let oldApiToken = defaults.string(forKey: "apiToken"), !oldApiToken.isEmpty {
-            KeychainHelper.shared.save(oldApiToken, service: "ghostmail", account: "apiToken")
-            defaults.removeObject(forKey: "apiToken")
+            if KeychainHelper.shared.save(oldApiToken, service: "ghostmail", account: "apiToken") {
+                defaults.removeObject(forKey: "apiToken")
+            }
+        }
+
+        // One-time migration: re-save existing items so they pick up the helper's
+        // current accessibility (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
+        // Items written earlier under `…WhenUnlocked…` keep that attribute until
+        // updated, which made them unreadable during locked background wakes.
+        // Gated by a flag so we don't pay the cost on every launch; the flag is
+        // only set once every item was migrated, so a launch while the keychain
+        // is locked simply retries on the next launch. (V1 only covered the
+        // `WhenUnlockedThisDeviceOnly` level, so it is intentionally superseded.)
+        let migrationFlag = "keychainAccessibilityMigratedV2"
+        if !defaults.bool(forKey: migrationFlag) {
+            var ghostmailAccounts: [String] = ["accountId", "zoneId", "apiToken"]
+            if let data = defaults.data(forKey: "cloudflareZones"),
+               let persistedZones = try? JSONDecoder().decode([PersistedCloudflareZone].self, from: data) {
+                ghostmailAccounts.append(contentsOf: persistedZones.map { "apiToken_\($0.zoneId)" })
+            }
+            let ghostmailMigrated = KeychainHelper.shared.migrateAccessibilityToThisDeviceOnly(
+                service: "ghostmail",
+                accounts: ghostmailAccounts
+            )
+            let smtpMigrated = KeychainHelper.shared.migrateAccessibilityToThisDeviceOnly(
+                service: "com.sendmebits.ghostmail.smtp",
+                accounts: ["smtp_settings"]
+            )
+            if ghostmailMigrated && smtpMigrated {
+                defaults.set(true, forKey: migrationFlag)
+            }
         }
         
-        // Load from Keychain
-        self.accountId = (KeychainHelper.shared.readString(service: "ghostmail", account: "accountId") ?? accountId).trimmingCharacters(in: .whitespacesAndNewlines)
-        self.zoneId = (KeychainHelper.shared.readString(service: "ghostmail", account: "zoneId") ?? zoneId).trimmingCharacters(in: .whitespacesAndNewlines)
-        self.apiToken = (KeychainHelper.shared.readString(service: "ghostmail", account: "apiToken") ?? apiToken).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Load from Keychain. A read can fail for reasons other than "item not
+        // found" (notably `errSecInteractionNotAllowed` when the app is woken in
+        // the background while the device is locked). Track that so we never
+        // mistake a locked keychain for missing credentials.
+        var keychainUnavailable = false
+        func loadKeychainString(_ account: String) -> String? {
+            let result = KeychainHelper.shared.readStringResult(service: "ghostmail", account: account)
+            if result.unavailable { keychainUnavailable = true }
+            return result.value
+        }
+        
+        self.accountId = (loadKeychainString("accountId") ?? accountId).trimmingCharacters(in: .whitespacesAndNewlines)
+        self.zoneId = (loadKeychainString("zoneId") ?? zoneId).trimmingCharacters(in: .whitespacesAndNewlines)
+        self.apiToken = (loadKeychainString("apiToken") ?? apiToken).trimmingCharacters(in: .whitespacesAndNewlines)
         self.isAuthenticated = defaults.bool(forKey: "isAuthenticated")
 
         // Load multi-zone configuration
@@ -66,7 +114,7 @@ class CloudflareClient: ObservableObject {
             if let persistedZones = try? JSONDecoder().decode([PersistedCloudflareZone].self, from: data) {
                 self.zones = persistedZones.map { pZone in
                     // Load token from Keychain
-                    var token = KeychainHelper.shared.readString(service: "ghostmail", account: "apiToken_\(pZone.zoneId)") ?? ""
+                    var token = loadKeychainString("apiToken_\(pZone.zoneId)") ?? ""
                     
                     // Fallback: If token is missing and this is the primary zone, use the primary token
                     if token.isEmpty && pZone.zoneId == self.zoneId {
@@ -89,7 +137,7 @@ class CloudflareClient: ObservableObject {
             } 
             // Fallback: Try to decode as old insecure zones (migration path)
             else if let oldZones = try? JSONDecoder().decode([CloudflareZone].self, from: data) {
-                print("Migrating zones to secure storage...")
+                debugLog("Migrating zones to secure storage...")
                 self.zones = oldZones
                 // Trigger persistence which will now save tokens to Keychain and strip them from UserDefaults
                 persistZones()
@@ -109,17 +157,99 @@ class CloudflareClient: ObservableObject {
         
         // MARK: - Handle iCloud Restore Scenario
         // After restoring from iCloud backup, UserDefaults syncs but Keychain doesn't.
-        // Detect when isAuthenticated is true but tokens are missing.
-        if self.isAuthenticated && !hasValidCredentials {
-            print("[CloudflareClient] ⚠️ Credentials missing after iCloud restore. Tokens not found in Keychain.")
-            print("[CloudflareClient] Resetting authentication state - user will need to re-enter credentials.")
-            LogBuffer.shared.add("[CloudflareClient] Credentials missing (likely iCloud restore). Prompting re-authentication.")
-            
-            // Reset authentication state but preserve zone configuration (domain names, etc.)
-            // so user only needs to re-enter their API tokens
-            self.isAuthenticated = false
-            UserDefaults.standard.set(false, forKey: "isAuthenticated")
+        // Detect when isAuthenticated is true but tokens are genuinely missing.
+        // If the keychain merely couldn't be read (device locked during a background
+        // wake), leave auth state untouched and recover once it becomes readable.
+        self.keychainWasUnavailable = keychainUnavailable
+        if keychainUnavailable {
+            debugLog("[CloudflareClient] Keychain unavailable at launch (likely locked); deferring credential load.")
+            LogBuffer.shared.add("[CloudflareClient] Keychain unavailable at launch (device likely locked). Auth state preserved; will retry on unlock.")
         }
+        resetAuthIfCredentialsGenuinelyMissing()
+    }
+    
+    /// True when a Keychain read failed for a reason other than "item not found"
+    /// (e.g. the app was launched in the background while the device was locked),
+    /// so the credentials currently in memory may be incomplete rather than gone.
+    /// Published so views can hold off on "missing token" prompts until it clears.
+    @Published private(set) var keychainWasUnavailable = false
+    
+    /// Resets `isAuthenticated` when the stored session claims to be signed in but
+    /// the Keychain was readable and holds no usable tokens (typically after an
+    /// iCloud restore, where UserDefaults syncs but the Keychain does not).
+    /// Never acts while the Keychain is unavailable: a locked device must not be
+    /// confused with missing credentials, otherwise the login screen is persisted.
+    private func resetAuthIfCredentialsGenuinelyMissing() {
+        guard !keychainWasUnavailable else { return }
+        guard isAuthenticated && !hasValidCredentials else { return }
+        
+        debugLog("[CloudflareClient] ⚠️ Credentials missing after iCloud restore. Tokens not found in Keychain.")
+        debugLog("[CloudflareClient] Resetting authentication state - user will need to re-enter credentials.")
+        LogBuffer.shared.add("[CloudflareClient] Credentials missing (likely iCloud restore). Prompting re-authentication.")
+        
+        // Reset authentication state but preserve zone configuration (domain names, etc.)
+        // so user only needs to re-enter their API tokens
+        isAuthenticated = false
+        UserDefaults.standard.set(false, forKey: "isAuthenticated")
+    }
+    
+    /// Re-reads credentials from the Keychain after a launch where it was
+    /// unavailable (device locked). Safe to call repeatedly; it does nothing once
+    /// credentials are loaded. If the Keychain is still locked, the flag stays set
+    /// and a later call (scene active / protected data available) tries again.
+    @MainActor
+    func reloadCredentialsFromKeychainIfNeeded() {
+        guard keychainWasUnavailable || (isAuthenticated && !hasValidCredentials) else { return }
+        
+        var unavailable = false
+        func load(_ account: String) -> String? {
+            let result = KeychainHelper.shared.readStringResult(service: "ghostmail", account: account)
+            if result.unavailable { unavailable = true }
+            return result.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        
+        // Primary credentials: only overwrite what was actually found, so a partial
+        // read can never blank out values already in memory.
+        if let value = load("accountId"), !value.isEmpty { accountId = value }
+        if let value = load("zoneId"), !value.isEmpty { zoneId = value }
+        if let value = load("apiToken"), !value.isEmpty { apiToken = value }
+        
+        // Per-zone tokens, with the same primary-token fallback used at init.
+        for index in zones.indices where zones[index].apiToken.isEmpty {
+            var token = load("apiToken_\(zones[index].zoneId)") ?? ""
+            if token.isEmpty && zones[index].zoneId == zoneId {
+                token = apiToken
+            }
+            if !token.isEmpty {
+                zones[index].apiToken = token
+            }
+        }
+        
+        // Same single-zone migration as init, for installs with no zones array.
+        if !accountId.isEmpty, !zoneId.isEmpty, !apiToken.isEmpty, zones.isEmpty {
+            zones = [CloudflareZone(accountId: accountId, zoneId: zoneId, apiToken: apiToken, accountName: accountName, domainName: domainName)]
+        }
+        
+        keychainWasUnavailable = unavailable
+        
+        if hasValidCredentials {
+            debugLog("[CloudflareClient] Credentials reloaded from Keychain after deferred launch.")
+            LogBuffer.shared.add("[CloudflareClient] Credentials reloaded from Keychain after device unlock.")
+            persistZones()
+            
+            // The startup task skips this while credentials are empty.
+            if domainName.isEmpty {
+                Task {
+                    do {
+                        try await fetchDomainName()
+                    } catch {
+                        debugLog("Error fetching domain name after credential reload: \(error)")
+                    }
+                }
+            }
+        }
+        
+        resetAuthIfCredentialsGenuinelyMissing()
     }
     
     /// Check if we have valid credentials to make API calls.
@@ -163,11 +293,15 @@ class CloudflareClient: ObservableObject {
         // If this is the primary zone, also update the primary credentials
         if zoneId == self.zoneId {
             self.apiToken = token
-            KeychainHelper.shared.save(token, service: "ghostmail", account: "apiToken")
+            if !KeychainHelper.shared.save(token, service: "ghostmail", account: "apiToken") {
+                debugLog("⚠️ Keychain save failed for primary zone token")
+            }
         }
         
         // Save to Keychain
-        KeychainHelper.shared.save(token, service: "ghostmail", account: "apiToken_\(zoneId)")
+        if !KeychainHelper.shared.save(token, service: "ghostmail", account: "apiToken_\(zoneId)") {
+            debugLog("⚠️ Keychain save failed for zone token \(maskId(zoneId)) — token may be missing on next launch")
+        }
         
         // Persist zone changes
         persistZones()
@@ -188,6 +322,13 @@ class CloudflareClient: ObservableObject {
 
     private func maskedURL(_ url: URL, accountId: String? = nil, zoneId: String? = nil) -> String {
         var s = url.absoluteString
+        if let zid = zoneId, !zid.isEmpty { s = s.replacingOccurrences(of: zid, with: maskId(zid)) }
+        if let aid = accountId, !aid.isEmpty { s = s.replacingOccurrences(of: aid, with: maskId(aid)) }
+        return s
+    }
+
+    private func maskedResponseBody(_ body: String, accountId: String? = nil, zoneId: String? = nil) -> String {
+        var s = body
         if let zid = zoneId, !zid.isEmpty { s = s.replacingOccurrences(of: zid, with: maskId(zid)) }
         if let aid = accountId, !aid.isEmpty { s = s.replacingOccurrences(of: aid, with: maskId(aid)) }
         return s
@@ -232,21 +373,21 @@ class CloudflareClient: ObservableObject {
         // First try user token verification
         let userTokenResult = await verifyUserToken(using: token)
         if userTokenResult.isValid {
-            print("[Cloudflare] Token verified as user token")
+            debugLog("[Cloudflare] Token verified as user token")
             return true
         }
         
         // If user token verification fails, try to validate as account token
-        print("[Cloudflare] User token verification failed (\(userTokenResult.error ?? "unknown error")), attempting to validate as account token")
+        debugLog("[Cloudflare] User token verification failed (\(userTokenResult.error ?? "unknown error")), attempting to validate as account token")
         let accountTokenValid = await validateAccountToken(using: token)
         
         if accountTokenValid {
-            print("[Cloudflare] Token verified as account token")
+            debugLog("[Cloudflare] Token verified as account token")
             return true
         }
         
         // Both verification methods failed
-        print("[Cloudflare] Both user and account token verification failed")
+        debugLog("[Cloudflare] Both user and account token verification failed")
         throw CloudflareError(message: "Invalid API token. Please ensure your token has the correct permissions for Email Routing and Zone access.")
     }
     
@@ -259,27 +400,27 @@ class CloudflareClient: ObservableObject {
             "Content-Type": "application/json"
         ]
         
-        print("[Cloudflare] Verifying user token: GET \(url)")
+        debugLog("[Cloudflare] Verifying user token: GET \(url)")
         
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse else {
-                print("[Cloudflare] User token verification failed: Invalid HTTP response")
+                debugLog("[Cloudflare] User token verification failed: Invalid HTTP response")
                 return (false, "Invalid response from server")
             }
             
             if httpResponse.statusCode == 200 {
                 if let responseString = String(data: data, encoding: .utf8) {
-                    print("[Cloudflare] User token verification successful: \(responseString)")
+                    debugLog("[Cloudflare] User token verification successful: \(responseString)")
                 }
                 return (true, nil)
             } else {
                 let responseBody = String(data: data, encoding: .utf8) ?? "<non-utf8 body>"
-                print("[Cloudflare] User token verification failed: status=\(httpResponse.statusCode), body=\(responseBody)")
+                debugLog("[Cloudflare] User token verification failed: status=\(httpResponse.statusCode), body=\(responseBody)")
                 return (false, "User token verification failed with status \(httpResponse.statusCode)")
             }
         } catch {
-            print("[Cloudflare] User token verification error: \(error)")
+            debugLog("[Cloudflare] User token verification error: \(error)")
             return (false, error.localizedDescription)
         }
     }
@@ -294,25 +435,25 @@ class CloudflareClient: ObservableObject {
             "Content-Type": "application/json"
         ]
         
-        print("[Cloudflare] Validating account token by listing accounts: GET \(url)")
+        debugLog("[Cloudflare] Validating account token by listing accounts: GET \(url)")
         
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse else {
-                print("[Cloudflare] Account token validation failed: Invalid HTTP response")
+                debugLog("[Cloudflare] Account token validation failed: Invalid HTTP response")
                 return false
             }
             
             if httpResponse.statusCode == 200 {
-                print("[Cloudflare] Account token validation successful")
+                debugLog("[Cloudflare] Account token validation successful")
                 return true
             } else {
                 let responseBody = String(data: data, encoding: .utf8) ?? "<non-utf8 body>"
-                print("[Cloudflare] Account token validation failed: status=\(httpResponse.statusCode), body=\(responseBody)")
+                debugLog("[Cloudflare] Account token validation failed: status=\(httpResponse.statusCode), body=\(responseBody)")
                 return false
             }
         } catch {
-            print("[Cloudflare] Account token validation error: \(error)")
+            debugLog("[Cloudflare] Account token validation error: \(error)")
             return false
         }
     }
@@ -335,7 +476,7 @@ class CloudflareClient: ObservableObject {
             request.allHTTPHeaderFields = headers
             
         let msg1 = "Requesting URL: \(maskedURL(url, zoneId: zoneId))"
-        print(msg1); LogBuffer.shared.add(msg1)
+        debugLog(msg1); LogBuffer.shared.add(msg1)
             
             let (data, response) = try await URLSession.shared.data(for: request)
             
@@ -345,7 +486,7 @@ class CloudflareClient: ObservableObject {
             
             if httpResponse.statusCode != 200 {
                 if let errorString = String(data: data, encoding: .utf8) {
-                    print("Error response: \(errorString)")
+                    debugLog("Error response: \(errorString)")
                 }
                 
                 if let errorResponse = try? JSONDecoder().decode(CloudflareErrorResponse.self, from: data) {
@@ -363,7 +504,8 @@ class CloudflareClient: ObservableObject {
             allRules.append(contentsOf: cloudflareResponse.result)
             
             // Check if we've fetched all pages
-            if let resultInfo = cloudflareResponse.result_info {
+            // Stop on an empty page even if total_count says more exist, to avoid looping forever
+            if let resultInfo = cloudflareResponse.result_info, !cloudflareResponse.result.isEmpty {
                 if allRules.count >= resultInfo.total_count {
                     break
                 }
@@ -375,23 +517,7 @@ class CloudflareClient: ObservableObject {
         }
         
         // Print the total number of rules fetched
-        print("Total email rules fetched: \(allRules.count)")
-        
-        // Collect all unique forwarding addresses and update cache
-        let forwards = Set(allRules.compactMap { rule -> String? in
-            // Only consider forward actions
-            guard let forwardAction = rule.actions.first(where: { $0.type == "forward" }),
-                  let values = forwardAction.value,
-                  let firstValue = values.first else { return nil }
-            return firstValue
-        })
-        
-        // Update forwarding addresses cache from rules
-        await MainActor.run {
-            self.forwardingAddresses = forwards
-            self.forwardingAddressesCache = forwards
-            self.lastForwardingAddressesFetch = Date()
-        }
+        debugLog("Total email rules fetched: \(allRules.count)")
         
         // Convert to CloudflareEmailRule and ensure there are no duplicates by email address
         var uniqueRules: [CloudflareEmailRule] = []
@@ -465,9 +591,17 @@ class CloudflareClient: ObservableObject {
                 throw CloudflareError(message: "Failed to fetch rules for zone \(maskId(zone.zoneId))")
             }
             let cloudflareResponse = try JSONDecoder().decode(CloudflareResponse<[EmailRule]>.self, from: data)
-            guard cloudflareResponse.success else { break }
+            // Throw (instead of silently returning partial data) so callers never
+            // mistake an incomplete rule list for the full set — syncEmailRules
+            // deletes local aliases missing from this list.
+            guard cloudflareResponse.success else {
+                throw CloudflareError(message: cloudflareResponse.errors.first?.message ?? "API request was not successful")
+            }
             allRules.append(contentsOf: cloudflareResponse.result)
-            if let info = cloudflareResponse.result_info, allRules.count < info.total_count {
+            // Stop on an empty page even if total_count says more exist, to avoid looping forever
+            if let info = cloudflareResponse.result_info,
+               !cloudflareResponse.result.isEmpty,
+               allRules.count < info.total_count {
                 currentPage += 1
             } else { break }
         }
@@ -490,14 +624,41 @@ class CloudflareClient: ObservableObject {
         return uniqueRules
     }
 
-    // Fetch rules across all configured zones
-    func getEmailRulesAllZones() async throws -> [CloudflareEmailRule] {
+    // Fetch rules across all configured zones.
+    // Zones without an API token (e.g. awaiting re-auth after an iCloud restore) are
+    // skipped, and a failure in one zone doesn't abort the others. `fetchedZoneIds`
+    // tells callers which zones were fetched completely, so sync logic never treats
+    // aliases from a skipped/failed zone as deleted.
+    func getEmailRulesAllZonesDetailed() async throws -> (rules: [CloudflareEmailRule], fetchedZoneIds: Set<String>) {
         var aggregated: [CloudflareEmailRule] = []
+        var fetchedZoneIds: Set<String> = []
+        var firstError: Error?
+        var attemptedZones = 0
         for zone in zones {
-            let rules = try await getEmailRules(for: zone)
-            aggregated.append(contentsOf: rules)
+            guard !zone.apiToken.isEmpty else {
+                debugLog("Skipping zone \(maskId(zone.zoneId)): no API token configured")
+                continue
+            }
+            attemptedZones += 1
+            do {
+                let rules = try await getEmailRules(for: zone)
+                aggregated.append(contentsOf: rules)
+                fetchedZoneIds.insert(zone.zoneId)
+            } catch {
+                debugLog("Failed to fetch rules for zone \(maskId(zone.zoneId)): \(error)")
+                if firstError == nil { firstError = error }
+            }
         }
-        return aggregated
+        // If every zone we attempted failed, surface the error instead of
+        // returning an empty result that looks like "no aliases anywhere".
+        if fetchedZoneIds.isEmpty, attemptedZones > 0, let error = firstError {
+            throw error
+        }
+        return (aggregated, fetchedZoneIds)
+    }
+
+    func getEmailRulesAllZones() async throws -> [CloudflareEmailRule] {
+        try await getEmailRulesAllZonesDetailed().rules
     }
     
     func createEmailRule(emailAddress: String, forwardTo: String) async throws -> EmailRule {
@@ -526,9 +687,8 @@ class CloudflareClient: ObservableObject {
         
         request.httpBody = try JSONSerialization.data(withJSONObject: rule)
         
-        let (data, _) = try await URLSession.shared.data(for: request)
-        let response = try JSONDecoder().decode(CloudflareResponse<EmailRule>.self, from: data)
-        return response.result
+        let (data, response) = try await URLSession.shared.data(for: request)
+        return try decodeCreateEmailRuleResponse(data: data, response: response)
     }
 
     // Overload to create a rule in a specified zone using that zone's token
@@ -560,9 +720,61 @@ class CloudflareClient: ObservableObject {
         ] as [String: Any]
 
         request.httpBody = try JSONSerialization.data(withJSONObject: rule)
-        let (data, _) = try await URLSession.shared.data(for: request)
-        let response = try JSONDecoder().decode(CloudflareResponse<EmailRule>.self, from: data)
-        return response.result
+        let (data, response) = try await URLSession.shared.data(for: request)
+        return try decodeCreateEmailRuleResponse(data: data, response: response)
+    }
+
+    private func decodeCreateEmailRuleResponse(data: Data, response: URLResponse) throws -> EmailRule {
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw CloudflareError(message: "Invalid response from server")
+        }
+
+        if !(200...299).contains(httpResponse.statusCode) {
+            throw createEmailRuleError(from: data, statusCode: httpResponse.statusCode)
+        }
+
+        do {
+            let createResponse = try JSONDecoder().decode(CloudflareCreateEmailRuleResponse.self, from: data)
+            guard createResponse.success, let rule = createResponse.result else {
+                throw createEmailRuleError(from: createResponse.errors ?? [], statusCode: httpResponse.statusCode)
+            }
+            return rule
+        } catch let cloudflareError as CloudflareError {
+            throw cloudflareError
+        } catch {
+            throw CloudflareError(message: "Failed to create email alias")
+        }
+    }
+
+    private func createEmailRuleError(from data: Data, statusCode: Int) -> CloudflareError {
+        if let errorResponse = try? JSONDecoder().decode(CloudflareErrorResponse.self, from: data) {
+            return createEmailRuleError(from: errorResponse.errors, statusCode: statusCode)
+        }
+
+        if statusCode == 409 {
+            return CloudflareError(message: "Email already exists")
+        }
+
+        return CloudflareError(message: "Failed to create email alias")
+    }
+
+    private func createEmailRuleError(from errors: [CloudflareErrorDetail], statusCode: Int) -> CloudflareError {
+        if statusCode == 409 || errors.contains(where: { isDuplicateEmailRuleError($0) }) {
+            return CloudflareError(message: "Email already exists")
+        }
+
+        return CloudflareError(message: errors.first?.message ?? "Failed to create email alias")
+    }
+
+    private func isDuplicateEmailRuleError(_ error: CloudflareErrorDetail) -> Bool {
+        let message = error.message.lowercased()
+        return message.contains("already exists")
+            || message.contains("already exist")
+            || message.contains("already in use")
+            || message.contains("already been taken")
+            || message.contains("duplicate")
+            || message.contains("conflict")
+            || message.contains("must be unique")
     }
     
     // MARK: - Analytics
@@ -593,6 +805,19 @@ class CloudflareClient: ObservableObject {
         let from: String
         let datetime: String
         let action: String  // "forward", "drop", or "reject"
+    }
+
+    private struct PermissionCheckData: Decodable {
+        let viewer: PermissionCheckViewer?
+    }
+    private struct PermissionCheckViewer: Decodable {
+        let zones: [PermissionCheckZone]
+    }
+    private struct PermissionCheckZone: Decodable {
+        let emailRoutingAdaptive: [PermissionCheckEntry]
+    }
+    private struct PermissionCheckEntry: Decodable {
+        let to: String?
     }
 
     /// Fetch email statistics with smart delta optimization
@@ -639,21 +864,21 @@ class CloudflareClient: ObservableObject {
                 daysToFetch = 1
                 useDeltaFetch = true
                 if cacheAgeHours < 1 {
-                    print("📊 Delta fetch: Cache is \(Int(cacheAge / 60))m old, fetching last 24h only")
+                    debugLog("📊 Delta fetch: Cache is \(Int(cacheAge / 60))m old, fetching last 24h only")
                 } else {
-                    print("📊 Delta fetch: Cache is \(Int(cacheAgeHours))h old, fetching last 24h only")
+                    debugLog("📊 Delta fetch: Cache is \(Int(cacheAgeHours))h old, fetching last 24h only")
                 }
             } else {
                 // Cache is too old, do full 7-day fetch
                 daysToFetch = 7
                 useDeltaFetch = false
-                print("📊 Full fetch: Cache is \(Int(cacheAgeHours))h old")
+                debugLog("📊 Full fetch: Cache is \(Int(cacheAgeHours))h old")
             }
         } else {
             // No cache or forced full fetch
             daysToFetch = 7
             useDeltaFetch = false
-            print("📊 Full fetch: No cache available or forced refresh")
+            debugLog("📊 Full fetch: No cache available or forced refresh")
         }
         
         for i in 0..<daysToFetch {
@@ -702,9 +927,10 @@ class CloudflareClient: ObservableObject {
                 let graphQLResponse = try JSONDecoder().decode(GraphQLResponse<EmailRoutingAnalyticsData>.self, from: data)
                 
                 if let errors = graphQLResponse.errors, let firstError = errors.first {
-                    // Ignore "time range too large" errors if they happen for some reason, just return empty
-                    print("GraphQL Error: \(firstError.message)")
-                    return [String: [EmailStatistic.EmailDetail]]()
+                    // Throw instead of returning empty data so permission/auth problems
+                    // don't masquerade as "no email activity"
+                    debugLog("GraphQL Error: \(firstError.message)")
+                    throw CloudflareError(message: "Analytics query failed: \(firstError.message)")
                 }
                 
                 guard let logs = graphQLResponse.data?.viewer.zones.first?.emailRoutingAdaptive else {
@@ -748,16 +974,39 @@ class CloudflareClient: ObservableObject {
         }
         
         var totalDetails: [String: [EmailStatistic.EmailDetail]] = [:]
+        // Adjacent day chunks use inclusive datetime_geq/datetime_leq bounds, so an
+        // event landing exactly on a chunk boundary appears in two chunks. Dedupe
+        // with the same composite key used by the delta merge below.
+        var seenDetailKeys = Set<String>()
+        var failedChunks = 0
+        var firstChunkError: Error?
         
         for task in tasks {
             do {
                 let chunkDetails = try await task.value
                 for (email, details) in chunkDetails {
-                    totalDetails[email, default: []].append(contentsOf: details)
+                    for detail in details {
+                        let key = "\(email)|\(detail.from)|\(detail.date.timeIntervalSince1970)"
+                        if seenDetailKeys.insert(key).inserted {
+                            totalDetails[email, default: []].append(detail)
+                        }
+                    }
                 }
             } catch {
-                print("Failed to fetch chunk: \(error)")
+                debugLog("Failed to fetch chunk: \(error)")
+                failedChunks += 1
+                if firstChunkError == nil { firstChunkError = error }
                 // Continue with other chunks
+            }
+        }
+        
+        // If every chunk failed we have no fresh data at all. A delta fetch with
+        // cached data can still return valid (slightly stale) statistics via the
+        // merge below; otherwise surface the error instead of returning empty stats.
+        if !tasks.isEmpty, failedChunks == tasks.count, let error = firstChunkError {
+            let canFallBackToCache = useDeltaFetch && !(cachedData?.isEmpty ?? true)
+            if !canFallBackToCache {
+                throw error
             }
         }
         
@@ -792,7 +1041,7 @@ class CloudflareClient: ObservableObject {
                 }
             }
             
-            print("📊 Delta merge: Added \(addedFromCache) cached entries, combined with fresh data from \(cached.count) cached email addresses")
+            debugLog("📊 Delta merge: Added \(addedFromCache) cached entries, combined with fresh data from \(cached.count) cached email addresses")
         }
         
         return totalDetails.map { 
@@ -809,6 +1058,11 @@ class CloudflareClient: ObservableObject {
     
     func validateAnalyticsPermission(for zone: CloudflareZone) async throws -> Bool {
         let url = URL(string: "\(baseURL)/graphql")!
+        let isoFormatter = ISO8601DateFormatter()
+        isoFormatter.formatOptions = [.withInternetDateTime]
+        let endDateString = isoFormatter.string(from: Date())
+        let startDateString = isoFormatter.string(from: Date().addingTimeInterval(-24 * 60 * 60))
+        
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.allHTTPHeaderFields = [
@@ -816,12 +1070,15 @@ class CloudflareClient: ObservableObject {
             "Content-Type": "application/json"
         ]
         
-        // Lightweight query to check permissions
+        // Match the real analytics query shape so the permission probe exercises the same API path.
         let query = """
         query Viewer {
           viewer {
             zones(filter: {zoneTag: "\(zone.zoneId)"}) {
-              emailRoutingAdaptive(limit: 1) {
+              emailRoutingAdaptive(
+                filter: {datetime_geq: "\(startDateString)", datetime_leq: "\(endDateString)"},
+                limit: 1
+              ) {
                 to
               }
             }
@@ -838,14 +1095,19 @@ class CloudflareClient: ObservableObject {
              return false
         }
         
-        let graphQLResponse = try JSONDecoder().decode(GraphQLResponse<EmailRoutingAnalyticsData>.self, from: data)
-        
-        if let errors = graphQLResponse.errors, !errors.isEmpty {
-            // If we get errors, likely permission denied or invalid query due to permissions
+        do {
+            let graphQLResponse = try JSONDecoder().decode(GraphQLResponse<PermissionCheckData>.self, from: data)
+            
+            if let errors = graphQLResponse.errors, !errors.isEmpty {
+                debugLog("[Analytics] Permission check GraphQL error: \(errors.map(\.message).joined(separator: "; "))")
+                return false
+            }
+            
+            return true
+        } catch {
+            debugLog("[Analytics] Permission check decode error: \(error.localizedDescription)")
             return false
         }
-        
-        return true
     }
     
     // MARK: - Catch-All Rule
@@ -870,13 +1132,13 @@ class CloudflareClient: ObservableObject {
         
         // Log response for debugging
         if let responseString = String(data: data, encoding: .utf8) {
-            print("📧 Catch-all GET response (\(httpResponse.statusCode)): \(responseString.prefix(500))")
+            debugLog("📧 Catch-all GET response (\(httpResponse.statusCode)): \(responseString.prefix(500))")
         }
         
         // Handle different status codes
         if httpResponse.statusCode == 404 {
             // No catch-all rule configured - this is normal for zones without catch-all set up
-            print("📧 No catch-all rule configured for this zone (404)")
+            debugLog("📧 No catch-all rule configured for this zone (404)")
             return .disabled
         }
         
@@ -986,7 +1248,7 @@ class CloudflareClient: ObservableObject {
         
         // Log the response for debugging
         if let responseString = String(data: data, encoding: .utf8) {
-            print("📧 Catch-all update response (\(httpResponse.statusCode)): \(responseString)")
+            debugLog("📧 Catch-all update response (\(httpResponse.statusCode)): \(responseString)")
         }
         
         guard httpResponse.statusCode == 200 else {
@@ -1009,7 +1271,7 @@ class CloudflareClient: ObservableObject {
             throw CloudflareError(message: "Failed to update catch-all rule (HTTP \(httpResponse.statusCode)). This zone may require Email Routing to be configured first in the Cloudflare Dashboard.")
         }
         
-        print("✅ Catch-all rule updated successfully for zone \(zone.zoneId)")
+        debugLog("✅ Catch-all rule updated successfully for zone \(zone.zoneId)")
     }
     
     /// Update catch-all rule using zone ID (convenience method)
@@ -1036,37 +1298,37 @@ class CloudflareClient: ObservableObject {
         // Only auto-enable if currently disabled (first-time setup scenario)
         // If we wanted to always check and potentially enable: remove this early return
         if currentSetting {
-            print("[Analytics] Already enabled, skipping permission check")
+            debugLog("[Analytics] Already enabled, skipping permission check")
             return true
         }
         
         // Get all zones with valid tokens
         let validZones = zones.filter { !$0.apiToken.isEmpty }
         guard !validZones.isEmpty else {
-            print("[Analytics] No zones with valid tokens, cannot check permissions")
+            debugLog("[Analytics] No zones with valid tokens, cannot check permissions")
             return false
         }
         
-        print("[Analytics] Checking analytics permissions for \(validZones.count) zone(s)")
+        debugLog("[Analytics] Checking analytics permissions for \(validZones.count) zone(s)")
         
         // Check if ANY zone has analytics permission
         for zone in validZones {
             do {
                 let hasPermission = try await validateAnalyticsPermission(for: zone)
                 if hasPermission {
-                    print("[Analytics] Permission granted for zone \(zone.domainName.isEmpty ? zone.zoneId : zone.domainName) - enabling analytics")
+                    debugLog("[Analytics] Permission granted for zone \(zone.domainName.isEmpty ? zone.zoneId : zone.domainName) - enabling analytics")
                     await MainActor.run {
                         UserDefaults.standard.set(true, forKey: "showAnalytics")
                     }
                     return true
                 }
             } catch {
-                print("[Analytics] Error checking permissions for zone: \(error.localizedDescription)")
+                debugLog("[Analytics] Error checking permissions for zone: \(error.localizedDescription)")
                 // Continue checking other zones
             }
         }
         
-        print("[Analytics] No zones have analytics permission")
+        debugLog("[Analytics] No zones have analytics permission")
         return false
     }
 
@@ -1091,7 +1353,7 @@ class CloudflareClient: ObservableObject {
             do {
                 try await fetchDomainName()
             } catch {
-                print("Error fetching domain name: \(error)")
+                debugLog("Error fetching domain name: \(error)")
             }
         }
 
@@ -1112,23 +1374,30 @@ class CloudflareClient: ObservableObject {
     
     @MainActor
     func logout() {
+        // Delete all per-zone API tokens from the Keychain BEFORE clearing the
+        // zones array, otherwise we'd have no way to know which keys to remove.
+        // Tokens are stored at "apiToken_<zoneId>" (see persistZones / init).
+        for zone in zones {
+            KeychainHelper.shared.delete(service: "ghostmail", account: "apiToken_\(zone.zoneId)")
+        }
+
         accountId = ""
         zoneId = ""
         apiToken = ""
         isAuthenticated = false
-        
+
         // Clear cache on logout
         forwardingAddressesCache = []
         lastForwardingAddressesFetch = .distantPast
-        
+
         let defaults = UserDefaults.standard
-        // Remove from Keychain
+        // Remove legacy single-zone credentials from Keychain
         KeychainHelper.shared.delete(service: "ghostmail", account: "accountId")
         KeychainHelper.shared.delete(service: "ghostmail", account: "zoneId")
         KeychainHelper.shared.delete(service: "ghostmail", account: "apiToken")
         defaults.removeObject(forKey: "isAuthenticated")
-    zones = []
-    defaults.removeObject(forKey: "cloudflareZones")
+        zones = []
+        defaults.removeObject(forKey: "cloudflareZones")
     }
     
     func updateEmailRule(tag: String, emailAddress: String, isEnabled: Bool, forwardTo: String, actionType: String = "forward") async throws {
@@ -1228,33 +1497,35 @@ class CloudflareClient: ObservableObject {
             return
         }
         
-        if forwardingAddresses.isEmpty {
+        // Cache is empty or expired — refresh from the API so newly verified
+        // destination addresses become available without an app restart
+        do {
+            try await refreshForwardingAddresses()
             
-            do {
-                try await refreshForwardingAddresses()
-                
-                // Add fallback logic if we couldn't get any verified addresses
-                if forwardingAddresses.isEmpty {
-                    // Check if we at least have a default forwarding email stored
-                    if !forwardingEmail.isEmpty {
-                        await MainActor.run {
-                            self.forwardingAddresses = [forwardingEmail]
-                            self.forwardingAddressesCache = [forwardingEmail]
-                        }
-                    } else if !accountId.isEmpty {
-                        // As a last resort, create a dummy fallback to prevent UI issues
-                        let fallbackEmail = "default@\(emailDomain)"
-                        await MainActor.run {
-                            self.forwardingAddresses = [fallbackEmail]
-                            self.forwardingAddressesCache = [fallbackEmail]
-                        }
-                    } else {
-                        throw CloudflareError(message: "No forwarding addresses available and unable to create fallback.")
+            // Add fallback logic if we couldn't get any verified addresses
+            if forwardingAddresses.isEmpty {
+                // Check if we at least have a default forwarding email stored
+                if !forwardingEmail.isEmpty {
+                    await MainActor.run {
+                        self.forwardingAddresses = [forwardingEmail]
+                        self.forwardingAddressesCache = [forwardingEmail]
                     }
+                } else if !accountId.isEmpty {
+                    // As a last resort, create a dummy fallback to prevent UI issues
+                    let fallbackEmail = "default@\(emailDomain)"
+                    await MainActor.run {
+                        self.forwardingAddresses = [fallbackEmail]
+                        self.forwardingAddressesCache = [fallbackEmail]
+                    }
+                } else {
+                    throw CloudflareError(message: "No forwarding addresses available and unable to create fallback.")
                 }
-            } catch {
-                throw error
             }
+        } catch {
+            // If the refresh failed but we still have a previously loaded (stale)
+            // list, keep showing it rather than failing the caller
+            guard !forwardingAddresses.isEmpty else { throw error }
+            debugLog("Failed to refresh forwarding addresses; keeping previous list: \(error)")
         }
     }
     
@@ -1268,13 +1539,13 @@ class CloudflareClient: ObservableObject {
     }
     
     func setDefaultForwardingAddress(_ address: String) {
-        print("Setting default forwarding address to: \(address)")
+        debugLog("Setting default forwarding address to: \(address)")
         // Only set if it's a valid forwarding address
         if forwardingAddresses.contains(address) || address.isEmpty {
             defaultForwardingAddress = address
-            print("Default forwarding address set successfully")
+            debugLog("Default forwarding address set successfully")
         } else {
-            print("Warning: Attempted to set invalid forwarding address: \(address)")
+            debugLog("Warning: Attempted to set invalid forwarding address: \(address)")
         }
     }
     
@@ -1334,23 +1605,24 @@ class CloudflareClient: ObservableObject {
         var logHeaders = headers
         if logHeaders["Authorization"] != nil { logHeaders["Authorization"] = "Bearer [REDACTED]" }
     let msg2 = "[Cloudflare] GET \(maskedURL(url, zoneId: zoneId)) — headers: \(logHeaders)"
-    print(msg2); LogBuffer.shared.add(msg2)
+    debugLog(msg2); LogBuffer.shared.add(msg2)
 
         let (data, response) = try await URLSession.shared.data(for: request)
 
         // Validate response and log diagnostic details on failure
         guard let httpResponse = response as? HTTPURLResponse else {
             let m = "[Cloudflare] Zone details: invalid HTTP response for zoneId=\(maskId(zoneId))"
-            print(m); LogBuffer.shared.add(m)
+            debugLog(m); LogBuffer.shared.add(m)
             throw CloudflareError(message: "Failed to fetch zone details")
         }
         guard httpResponse.statusCode == 200 else {
             let body = String(data: data, encoding: .utf8) ?? "<non-utf8 body>"
-            let m = "[Cloudflare] Zone details fetch failed — zoneId=\(maskId(zoneId)), status=\(httpResponse.statusCode), url=\(maskedURL(url, zoneId: zoneId)), body=\(body)"
-            print(m); LogBuffer.shared.add(m)
+            let safeBody = maskedResponseBody(body, accountId: accountId, zoneId: zoneId)
+            let m = "[Cloudflare] Zone details fetch failed — zoneId=\(maskId(zoneId)), status=\(httpResponse.statusCode), url=\(maskedURL(url, zoneId: zoneId)), body=\(safeBody)"
+            debugLog(m); LogBuffer.shared.add(m)
             if let apiErr = try? JSONDecoder().decode(CloudflareErrorResponse.self, from: data), let first = apiErr.errors.first {
                 let m2 = "[Cloudflare] API error: code=\(first.code) message=\(first.message)"
-                print(m2); LogBuffer.shared.add(m2)
+                debugLog(m2); LogBuffer.shared.add(m2)
             }
             throw CloudflareError(message: "Failed to fetch zone details")
         }
@@ -1372,7 +1644,7 @@ class CloudflareClient: ObservableObject {
 
         if zoneResponse.success {
             let m3 = "[Cloudflare] Zone details OK — zoneId=\(maskId(zoneId)), domain=\(zoneResponse.result.name), account=\(zoneResponse.result.account.name)"
-            print(m3); LogBuffer.shared.add(m3)
+            debugLog(m3); LogBuffer.shared.add(m3)
             await MainActor.run {
                 self.domainName = zoneResponse.result.name
                 self.accountName = zoneResponse.result.account.name
@@ -1384,18 +1656,19 @@ class CloudflareClient: ObservableObject {
             }
         } else {
             let body = String(data: data, encoding: .utf8) ?? "<non-utf8 body>"
-            let m4 = "[Cloudflare] Zone details response success=false — zoneId=\(maskId(zoneId)), body=\(body)"
-            print(m4); LogBuffer.shared.add(m4)
+            let safeBody = maskedResponseBody(body, accountId: accountId, zoneId: zoneId)
+            let m4 = "[Cloudflare] Zone details response success=false — zoneId=\(maskId(zoneId)), body=\(safeBody)"
+            debugLog(m4); LogBuffer.shared.add(m4)
             throw CloudflareError(message: "Failed to get domain name from zone response")
         }
     }
     
     func refreshForwardingAddresses() async throws {
-        print("Refreshing forwarding addresses...")
+        debugLog("Refreshing forwarding addresses...")
         
         // Check credentials are valid
         if accountId.isEmpty || zoneId.isEmpty || apiToken.isEmpty {
-            print("Error: Missing Cloudflare credentials")
+            debugLog("Error: Missing Cloudflare credentials")
             throw CloudflareError(message: "Missing Cloudflare credentials. Please check your account ID, zone ID, and API token.")
         }
         
@@ -1435,14 +1708,14 @@ class CloudflareClient: ObservableObject {
                     }
                     return "redacted@example.com"
                 }
-                print("Available addresses (sample): \(redactedAddresses.joined(separator: ", "))")
+                debugLog("Available addresses (sample): \(redactedAddresses.joined(separator: ", "))")
             } else {
-                print("Warning: No forwarding addresses found!")
+                debugLog("Warning: No forwarding addresses found!")
             }
         } catch {
-            print("Error refreshing forwarding addresses: \(error.localizedDescription)")
+            debugLog("Error refreshing forwarding addresses: \(error.localizedDescription)")
             if let cfError = error as? CloudflareError {
-                print("Cloudflare API error: \(cfError.message)")
+                debugLog("Cloudflare API error: \(cfError.message)")
             }
             // Re-throw the error so callers can handle it
             throw error
@@ -1451,11 +1724,11 @@ class CloudflareClient: ObservableObject {
     
     func fetchForwardingAddresses() async throws {
     let msgFA0 = "Fetching forwarding addresses directly from Cloudflare API"
-    print(msgFA0); LogBuffer.shared.add(msgFA0)
+    debugLog(msgFA0); LogBuffer.shared.add(msgFA0)
         // Get the full API URL with account ID
         let addressEndpoint = "\(baseURL)/accounts/\(accountId)/email/routing/addresses"
     let msgFA1 = "API Endpoint: \(maskedURL(URL(string: addressEndpoint)!, accountId: accountId))"
-    print(msgFA1); LogBuffer.shared.add(msgFA1)
+    debugLog(msgFA1); LogBuffer.shared.add(msgFA1)
         
         let url = URL(string: addressEndpoint)!
         var request = URLRequest(url: url)
@@ -1468,30 +1741,31 @@ class CloudflareClient: ObservableObject {
             logHeaders["Authorization"] = "Bearer [REDACTED]"
         }
     let msgFA2 = "Request headers: \(logHeaders)"
-    print(msgFA2); LogBuffer.shared.add(msgFA2)
+    debugLog(msgFA2); LogBuffer.shared.add(msgFA2)
         
         let (data, response) = try await URLSession.shared.data(for: request)
         
         guard let httpResponse = response as? HTTPURLResponse else {
             let error = CloudflareError(message: "Invalid HTTP response")
             let m = "Error: Invalid HTTP response"
-            print(m); LogBuffer.shared.add(m)
+            debugLog(m); LogBuffer.shared.add(m)
             throw error
         }
         
     let msgFA3 = "Response status code: \(httpResponse.statusCode)"
-    print(msgFA3); LogBuffer.shared.add(msgFA3)
+    debugLog(msgFA3); LogBuffer.shared.add(msgFA3)
         
         if httpResponse.statusCode != 200 {
             // Log the response body to help diagnose issues
             if let errorText = String(data: data, encoding: .utf8) {
-                let m = "Error response: \(errorText)"
-                print(m); LogBuffer.shared.add(m)
+                let safeErrorText = maskedResponseBody(errorText, accountId: accountId, zoneId: zoneId)
+                let m = "Error response: \(safeErrorText)"
+                debugLog(m); LogBuffer.shared.add(m)
             }
             
             let error = CloudflareError(message: "Failed to fetch forwarding addresses (HTTP \(httpResponse.statusCode))")
             let m = "Error: \(error.message)"
-            print(m); LogBuffer.shared.add(m)
+            debugLog(m); LogBuffer.shared.add(m)
             throw error
         }
         
@@ -1507,7 +1781,7 @@ class CloudflareClient: ObservableObject {
                 )
                 
                 if verifiedAddresses.isEmpty && !addressResponse.result.isEmpty {
-                    print("Warning: Found addresses but none are verified")
+                    debugLog("Warning: Found addresses but none are verified")
                 }
                 
                 await MainActor.run {
@@ -1534,7 +1808,7 @@ class CloudflareClient: ObservableObject {
         ]
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
-            if let errorText = String(data: data, encoding: .utf8) { print("Error response: \(errorText)") }
+            if let errorText = String(data: data, encoding: .utf8) { debugLog("Error response: \(errorText)") }
             throw CloudflareError(message: "Failed to fetch forwarding addresses for account \(maskId(accountId))")
         }
         let addressResponse = try JSONDecoder().decode(AddressResponse.self, from: data)
@@ -1613,11 +1887,15 @@ class CloudflareClient: ObservableObject {
         for zone in zones {
             // Skip saving if token is empty (though it shouldn't be for a valid zone)
             guard !zone.apiToken.isEmpty else { continue }
-            KeychainHelper.shared.save(zone.apiToken, service: "ghostmail", account: "apiToken_\(zone.zoneId)")
+            if !KeychainHelper.shared.save(zone.apiToken, service: "ghostmail", account: "apiToken_\(zone.zoneId)") {
+                debugLog("⚠️ Keychain save failed for zone token \(maskId(zone.zoneId)) — token may be missing on next launch")
+            }
             
             // If this is the primary zone, also save to the primary key
             if zone.zoneId == self.zoneId {
-                KeychainHelper.shared.save(zone.apiToken, service: "ghostmail", account: "apiToken")
+                if !KeychainHelper.shared.save(zone.apiToken, service: "ghostmail", account: "apiToken") {
+                    debugLog("⚠️ Keychain save failed for primary zone token")
+                }
             }
         }
     }
@@ -1670,13 +1948,13 @@ class CloudflareClient: ObservableObject {
             "Content-Type": "application/json"
         ]
         
-        print("[Cloudflare] Fetching MX records for zone \(maskId(zone.zoneId))")
+        debugLog("[Cloudflare] Fetching MX records for zone \(maskId(zone.zoneId))")
         
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
             let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
             let body = String(data: data, encoding: .utf8) ?? "<non-utf8 body>"
-            print("[Cloudflare] Failed to fetch DNS records: status=\(statusCode), body=\(body)")
+            debugLog("[Cloudflare] Failed to fetch DNS records: status=\(statusCode), body=\(body)")
             
             // Check for permissions error (403)
             if statusCode == 403 {
@@ -1722,7 +2000,7 @@ class CloudflareClient: ObservableObject {
         // Remove duplicates
         let uniqueSubdomains = Array(Set(subdomains)).sorted()
         
-        print("[Cloudflare] Found \(uniqueSubdomains.count) subdomains with email routing (excluding top-level domain): \(uniqueSubdomains)")
+        debugLog("[Cloudflare] Found \(uniqueSubdomains.count) subdomains with email routing (excluding top-level domain): \(uniqueSubdomains)")
         
         return uniqueSubdomains
     }
@@ -1730,12 +2008,12 @@ class CloudflareClient: ObservableObject {
     // Refresh subdomains for all zones (only for zones with subdomainsEnabled)
     @MainActor
     func refreshSubdomainsAllZones() async throws {
-        print("[Cloudflare] Refreshing subdomains for enabled zones")
+        debugLog("[Cloudflare] Refreshing subdomains for enabled zones")
         
         for (index, zone) in zones.enumerated() {
             // Skip zones that don't have subdomains enabled
             guard zone.subdomainsEnabled else {
-                print("[Cloudflare] Skipping subdomain fetch for zone \(maskId(zone.zoneId)) (disabled)")
+                debugLog("[Cloudflare] Skipping subdomain fetch for zone \(maskId(zone.zoneId)) (disabled)")
                 continue
             }
             
@@ -1743,13 +2021,13 @@ class CloudflareClient: ObservableObject {
                 let subdomains = try await fetchSubdomains(for: zone)
                 zones[index].subdomains = subdomains
             } catch {
-                print("[Cloudflare] Failed to fetch subdomains for zone \(maskId(zone.zoneId)): \(error)")
+                debugLog("[Cloudflare] Failed to fetch subdomains for zone \(maskId(zone.zoneId)): \(error)")
                 // Continue with other zones even if one fails
             }
         }
         
         persistZones()
-        print("[Cloudflare] Subdomain refresh complete")
+        debugLog("[Cloudflare] Subdomain refresh complete")
     }
     
     // Toggle subdomain discovery for a specific zone
@@ -1775,7 +2053,7 @@ class CloudflareClient: ObservableObject {
             persistZones()
         } catch {
             // Failed - don't enable, re-throw the error (already formatted in fetchSubdomains)
-            print("[Cloudflare] Failed to fetch subdomains after enabling: \(error)")
+            debugLog("[Cloudflare] Failed to fetch subdomains after enabling: \(error)")
             throw error
         }
     }
@@ -1790,18 +2068,18 @@ class CloudflareClient: ObservableObject {
             "Content-Type": "application/json"
         ]
         // Log request with redacted headers
-    print("[Cloudflare] GET \(maskedURL(url, zoneId: zoneId)) — headers: [Authorization: Bearer [REDACTED], Content-Type: application/json]")
+    debugLog("[Cloudflare] GET \(maskedURL(url, zoneId: zoneId)) — headers: [Authorization: Bearer [REDACTED], Content-Type: application/json]")
 
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
-            print("[Cloudflare] Zone details (add zone): invalid HTTP response for zoneId=\(maskId(zoneId))")
+            debugLog("[Cloudflare] Zone details (add zone): invalid HTTP response for zoneId=\(maskId(zoneId))")
             throw CloudflareError(message: "Failed to fetch zone details")
         }
         guard httpResponse.statusCode == 200 else {
             let body = String(data: data, encoding: .utf8) ?? "<non-utf8 body>"
-            print("[Cloudflare] Zone details fetch failed (add zone) — zoneId=\(maskId(zoneId)), status=\(httpResponse.statusCode), url=\(maskedURL(url, zoneId: zoneId)), body=\(body)")
+            debugLog("[Cloudflare] Zone details fetch failed (add zone) — zoneId=\(maskId(zoneId)), status=\(httpResponse.statusCode), url=\(maskedURL(url, zoneId: zoneId)), body=\(body)")
             if let apiErr = try? JSONDecoder().decode(CloudflareErrorResponse.self, from: data), let first = apiErr.errors.first {
-                print("[Cloudflare] API error: code=\(first.code) message=\(first.message)")
+                debugLog("[Cloudflare] API error: code=\(first.code) message=\(first.message)")
             }
             throw CloudflareError(message: "Failed to fetch zone details")
         }
@@ -1814,10 +2092,10 @@ class CloudflareClient: ObservableObject {
         let zoneResponse = try JSONDecoder().decode(ZoneResponse.self, from: data)
         guard zoneResponse.success else {
             let body = String(data: data, encoding: .utf8) ?? "<non-utf8 body>"
-            print("[Cloudflare] Zone details response success=false (add zone) — zoneId=\(maskId(zoneId)), body=\(body)")
+            debugLog("[Cloudflare] Zone details response success=false (add zone) — zoneId=\(maskId(zoneId)), body=\(body)")
             throw CloudflareError(message: "Failed to get domain name from zone response")
         }
-    print("[Cloudflare] Zone details OK (add zone) — zoneId=\(maskId(zoneId)), domain=\(zoneResponse.result.name), account=\(zoneResponse.result.account.name)")
+    debugLog("[Cloudflare] Zone details OK (add zone) — zoneId=\(maskId(zoneId)), domain=\(zoneResponse.result.name), account=\(zoneResponse.result.account.name)")
         return (domainName: zoneResponse.result.name, accountName: zoneResponse.result.account.name)
     }
     
@@ -1825,6 +2103,15 @@ class CloudflareClient: ObservableObject {
     
     @MainActor
     func syncEmailRules(modelContext: ModelContext) async throws {
+        // Single in-flight guard shared by every caller. The guard-and-set happens
+        // synchronously on the main actor (before any await), so this is race-free.
+        guard !isSyncing else {
+            debugLog("syncEmailRules already in progress; skipping duplicate request")
+            return
+        }
+        isSyncing = true
+        defer { isSyncing = false }
+        
         // ──────────────────────────────────────────────────────────────────────
         // STEP 0: Merge any iCloud-delivered duplicates BEFORE we build our map.
         // This is critical because the other device may have created its own
@@ -1835,19 +2122,29 @@ class CloudflareClient: ObservableObject {
         // ──────────────────────────────────────────────────────────────────────
         do {
             let merged = try EmailAlias.deduplicate(in: modelContext)
-            if merged > 0 { print("Pre-sync deduplication merged \(merged) iCloud duplicates") }
+            if merged > 0 { debugLog("Pre-sync deduplication merged \(merged) iCloud duplicates") }
         } catch {
-            print("Pre-sync deduplication error: \(error)")
+            debugLog("Pre-sync deduplication error: \(error)")
         }
         
-        var cloudflareRules = try await getEmailRulesAllZones()
+        // Capture deletion candidates before the network request yields. A create,
+        // import, or iCloud delivery can insert an alias while the request is in
+        // flight, and that alias may be absent from this older server snapshot.
+        // Copy values rather than retaining models whose properties can change.
+        let aliasesBeforeFetch = try modelContext.fetch(FetchDescriptor<EmailAlias>())
+        let deletionCandidates = Dictionary(uniqueKeysWithValues: aliasesBeforeFetch.map {
+            ($0.persistentModelID, (emailAddress: $0.emailAddress, zoneId: $0.zoneId, cloudflareTag: $0.cloudflareTag))
+        })
+
+        let fetchResult = try await getEmailRulesAllZonesDetailed()
+        var cloudflareRules = fetchResult.rules
         
         // Handle potential duplicates in Cloudflare rules
         // Keep track of seen email addresses and only include the first occurrence
         var seenEmails = Set<String>()
         cloudflareRules = cloudflareRules.filter { rule in
             guard !seenEmails.contains(rule.emailAddress) else {
-                print("⚠️ Skipping duplicate email rule for: \(rule.emailAddress)")
+                debugLog("⚠️ Skipping duplicate email rule for: \(rule.emailAddress)")
                 return false
             }
             seenEmails.insert(rule.emailAddress)
@@ -1885,19 +2182,27 @@ class CloudflareClient: ObservableObject {
                 }
             }
         } catch {
-            print("Error fetching existing aliases for refresh: \(error)")
+            debugLog("Error fetching existing aliases for refresh: \(error)")
         }
         
-        // Remove deleted aliases, but only those that belong to configured zones and are missing there
-        let configuredZoneIds = Set(zones.map { $0.zoneId })
+        // Remove deleted aliases, but only those belonging to zones whose rules were
+        // fetched completely this sync. Zones that were skipped (missing token) or
+        // failed to fetch must not have their aliases treated as deleted.
+        let fetchedZoneIds = fetchResult.fetchedZoneIds
         let descriptor = FetchDescriptor<EmailAlias>()
         if let allAliases = try? modelContext.fetch(descriptor) {
             for alias in allAliases {
-                // Only consider deleting if alias has a zoneId and belongs to a configured zone
-                guard !alias.zoneId.isEmpty, configuredZoneIds.contains(alias.zoneId) else { continue }
+                // Delete only records that existed before fetching and still refer
+                // to the same rule. New or renamed aliases await the next refresh.
+                guard let original = deletionCandidates[alias.persistentModelID],
+                      original.emailAddress == alias.emailAddress,
+                      original.zoneId == alias.zoneId,
+                      original.cloudflareTag == alias.cloudflareTag else { continue }
+                // Only consider deleting if alias has a zoneId and that zone was successfully fetched
+                guard !alias.zoneId.isEmpty, fetchedZoneIds.contains(alias.zoneId) else { continue }
                 // If no matching rule exists for that email in the aggregated set, delete
                 if cloudflareRulesByEmail[alias.emailAddress] == nil {
-                    print("Deleting alias not found in any configured zones: \(alias.emailAddress) [zone: \(alias.zoneId)]")
+                    debugLog("Deleting alias not found in any configured zones: \(alias.emailAddress) [zone: \(alias.zoneId)]")
                     modelContext.delete(alias)
                 }
             }
@@ -1934,7 +2239,7 @@ class CloudflareClient: ObservableObject {
                     // Adopt the iCloud-delivered record — update Cloudflare fields, keep metadata
                     // Only set changed properties to avoid dirtying the record needlessly
                     // (see note above about preventing CloudKit metadata overwrite)
-                    print("Adopting iCloud-delivered record for: \(emailAddress)")
+                    debugLog("Adopting iCloud-delivered record for: \(emailAddress)")
                     let adoptZoneId = rule.zoneId.trimmingCharacters(in: .whitespacesAndNewlines)
                     if arrivedFromICloud.isLoggedOut { arrivedFromICloud.isLoggedOut = false }
                     if arrivedFromICloud.cloudflareTag != rule.cloudflareTag { arrivedFromICloud.cloudflareTag = rule.cloudflareTag }
@@ -1965,9 +2270,9 @@ class CloudflareClient: ObservableObject {
         // Final dedup pass to merge any stragglers that arrived during the loop
         do {
             let removed = try EmailAlias.deduplicate(in: modelContext)
-            if removed > 0 { print("Post-sync deduplication merged \(removed) aliases") }
+            if removed > 0 { debugLog("Post-sync deduplication merged \(removed) aliases") }
         } catch {
-            print("Deduplication error: \(error)")
+            debugLog("Deduplication error: \(error)")
         }
     }
 }
@@ -1978,6 +2283,12 @@ struct CloudflareResponse<T: Codable>: Codable {
     let errors: [CloudflareErrorDetail]
     let messages: [String]
     let result_info: ResultInfo?
+}
+
+private struct CloudflareCreateEmailRuleResponse: Codable {
+    let result: EmailRule?
+    let success: Bool
+    let errors: [CloudflareErrorDetail]?
 }
 
 struct ResultInfo: Codable {

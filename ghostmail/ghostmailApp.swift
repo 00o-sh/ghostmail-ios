@@ -6,15 +6,16 @@
 //
 
 import SwiftUI
+import UIKit
 import SwiftData
 import CloudKit
-import Combine
 
 @main
 struct ghostmailApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @Environment(\.scenePhase) private var scenePhase
     let modelContainer: ModelContainer
+    private let cloudKitSyncActive: Bool
     @StateObject private var cloudflareClient = CloudflareClient(accountId: "", zoneId: "", apiToken: "")
     @StateObject private var deepLinkRouter = DeepLinkRouter()
     @AppStorage("iCloudSyncEnabled") private var iCloudSyncEnabled: Bool = true
@@ -47,48 +48,70 @@ struct ghostmailApp: App {
             UserDefaults.standard.set(UUID().uuidString, forKey: "userIdentifier")
         }
         
-        do {
-            // Create a model configuration based on iCloud sync preference
-            let config: ModelConfiguration
-            
-            if syncEnabled {
-                // CloudKit-enabled configuration with explicit schema
+        // Create the container, preferring CloudKit when sync is enabled but falling
+        // back to a local-only store (and finally in-memory) instead of crashing.
+        // Aliases re-sync from Cloudflare, so even the in-memory fallback is usable.
+        var cloudKitActive = false
+        var container: ModelContainer?
+        
+        if syncEnabled {
+            do {
                 let schema = Schema([EmailAlias.self])
-                config = ModelConfiguration(
-                    schema: schema, 
+                let config = ModelConfiguration(
+                    schema: schema,
                     cloudKitDatabase: .automatic
                 )
-            } else {
-                config = ModelConfiguration(isStoredInMemoryOnly: false)
+                container = try ModelContainer(for: EmailAlias.self, configurations: config)
+                cloudKitActive = true
+            } catch {
+                debugLog("Failed to initialize CloudKit ModelContainer, falling back to local store: \(error)")
             }
-            
-            // Initialize the ModelContainer with the correct class and configuration
-            modelContainer = try ModelContainer(for: EmailAlias.self, configurations: config)
-            
-            // Set up observers only if sync is enabled
-            if syncEnabled {
-                let container = modelContainer
-                // When iCloud pushes changes, debounce and run dedup, then pull metadata.
-                var remoteChangeTask: Task<Void, Never>?
-                NotificationCenter.default.addObserver(
-                    forName: Notification.Name("NSPersistentStoreRemoteChangeNotification"),
-                    object: nil,
-                    queue: .main
-                ) { _ in
-                    remoteChangeTask?.cancel()
-                    remoteChangeTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 2_000_000_000)
-                        guard !Task.isCancelled else { return }
-                        do {
-                            _ = try EmailAlias.deduplicate(in: container.mainContext)
-                        } catch { }
-                        NotificationCenter.default.post(name: .requestCloudKitMetadataPull, object: nil)
-                    }
+        }
+        
+        if container == nil {
+            do {
+                // SwiftData defaults to automatic CloudKit discovery, so local
+                // fallbacks must explicitly opt out even with iCloud entitlements.
+                let config = ModelConfiguration(
+                    isStoredInMemoryOnly: false,
+                    cloudKitDatabase: .none
+                )
+                container = try ModelContainer(for: EmailAlias.self, configurations: config)
+            } catch {
+                debugLog("Failed to initialize local ModelContainer, falling back to in-memory store: \(error)")
+                let config = ModelConfiguration(
+                    isStoredInMemoryOnly: true,
+                    cloudKitDatabase: .none
+                )
+                container = try? ModelContainer(for: EmailAlias.self, configurations: config)
+            }
+        }
+        
+        guard let resolvedContainer = container else {
+            fatalError("Could not initialize ModelContainer with any configuration")
+        }
+        modelContainer = resolvedContainer
+        cloudKitSyncActive = cloudKitActive
+        
+        // Set up observers only when CloudKit mirroring is actually active
+        if cloudKitActive {
+            // When iCloud pushes changes, debounce and run dedup, then pull metadata.
+            var remoteChangeTask: Task<Void, Never>?
+            NotificationCenter.default.addObserver(
+                forName: Notification.Name("NSPersistentStoreRemoteChangeNotification"),
+                object: nil,
+                queue: .main
+            ) { _ in
+                remoteChangeTask?.cancel()
+                remoteChangeTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    do {
+                        _ = try EmailAlias.deduplicate(in: resolvedContainer.mainContext)
+                    } catch { }
+                    NotificationCenter.default.post(name: .requestCloudKitMetadataPull, object: nil)
                 }
             }
-        } catch {
-            print("Failed to initialize ModelContainer: \(error)")
-            fatalError("Could not initialize ModelContainer: \(error)")
         }
     }
     
@@ -161,7 +184,9 @@ struct ghostmailApp: App {
                 } while cursor != nil
             }
             
-            let withMetadata = cloudMetadata.filter { !$0.value.notes.isEmpty || !$0.value.website.isEmpty }
+            // Include records that only carry a creation date — the merge loop below
+            // applies `created` independently of notes/website
+            let withMetadata = cloudMetadata.filter { !$0.value.notes.isEmpty || !$0.value.website.isEmpty || $0.value.created != nil }
             guard !withMetadata.isEmpty else { return }
             
             let descriptor = FetchDescriptor<EmailAlias>()
@@ -196,8 +221,16 @@ struct ghostmailApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .environment(\.cloudKitSyncActive, cloudKitSyncActive)
                 .environmentObject(cloudflareClient)
                 .environmentObject(deepLinkRouter)
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                    // The device was unlocked while the app process was alive (e.g. it was
+                    // launched in the background by a CloudKit push). Retry reading credentials.
+                    Task { @MainActor in
+                        cloudflareClient.reloadCredentialsFromKeychainIfNeeded()
+                    }
+                }
                 .onReceive(NotificationCenter.default.publisher(for: .requestCloudKitMetadataPull)) { _ in
                     Task { @MainActor in
                         guard iCloudSyncEnabled else { return }
@@ -208,20 +241,24 @@ struct ghostmailApp: App {
                 }
                 .task {
                     // Perform startup operations asynchronously to avoid blocking UI
-                    // If app was launched via Create Alias quick action, route to create view now
+                    // If app was launched via Create Alias quick action, route to create view now.
+                    // Clear the flag BEFORE posting so the scene-active handler can't deliver
+                    // the same quick action a second time.
                     if appDelegate.pendingCreateQuickAction {
+                        appDelegate.pendingCreateQuickAction = false
                         // Small delay to ensure view hierarchy is ready
                         try? await Task.sleep(nanoseconds: 200_000_000) // 0.2 seconds
                         // Post notification to trigger the same flow as when app is already running
                         NotificationCenter.default.post(name: .ghostmailOpenCreate, object: nil)
-                        appDelegate.pendingCreateQuickAction = false
                     }
                     
                     // Start the periodic timer
                     startUpdateTimer()
                     
-                    // If authenticated, refresh data from Cloudflare in parallel for faster startup
-                    if cloudflareClient.isAuthenticated {
+                    // If authenticated, refresh data from Cloudflare in parallel for faster startup.
+                    // Require usable credentials too: on a background launch while the device is
+                    // locked the Keychain is unreadable, so tokens are empty until it unlocks.
+                    if cloudflareClient.isAuthenticated && cloudflareClient.hasValidCredentials {
                         // Run critical startup operations in parallel with timeout
                         await withTaskGroup(of: Void.self) { group in
                             // Task 1: Fetch domain name if needed
@@ -232,7 +269,7 @@ struct ghostmailApp: App {
                                             try await cloudflareClient.fetchDomainName()
                                         }
                                     } catch {
-                                        print("App startup: Domain name fetch failed: \(error)")
+                                        debugLog("App startup: Domain name fetch failed: \(error)")
                                     }
                                 }
                             }
@@ -244,7 +281,7 @@ struct ghostmailApp: App {
                                         try await cloudflareClient.refreshForwardingAddresses()
                                     }
                                 } catch {
-                                    print("App startup: Forwarding addresses refresh failed: \(error)")
+                                    debugLog("App startup: Forwarding addresses refresh failed: \(error)")
                                 }
                             }
                             
@@ -257,7 +294,7 @@ struct ghostmailApp: App {
                                             try await cloudflareClient.refreshSubdomainsAllZones()
                                         }
                                     } catch {
-                                        print("App startup: Subdomains refresh failed: \(error)")
+                                        debugLog("App startup: Subdomains refresh failed: \(error)")
                                     }
                                 }
                             }
@@ -272,7 +309,7 @@ struct ghostmailApp: App {
                                             await self.preloadEmailStatistics()
                                         }
                                     } catch {
-                                        print("App startup: Statistics preload failed: \(error)")
+                                        debugLog("App startup: Statistics preload failed: \(error)")
                                     }
                                 }
                             }
@@ -283,17 +320,21 @@ struct ghostmailApp: App {
                     if iCloudSyncEnabled {
                         // Brief delay so other devices' changes can land before we dedupe (reduces races)
                         try? await Task.sleep(nanoseconds: 1_500_000_000) // 1.5 seconds
-                        do {
-                            let deleted = try EmailAlias.deduplicate(in: modelContainer.mainContext)
-                            if deleted > 0 { print("Deduplicated \(deleted) aliases on startup") }
-                        } catch {
-                            print("Error during startup deduplication: \(error)")
+                        if !cloudflareClient.isSyncing {
+                            do {
+                                let deleted = try EmailAlias.deduplicate(in: modelContainer.mainContext)
+                                if deleted > 0 { debugLog("Deduplicated \(deleted) aliases on startup") }
+                            } catch {
+                                debugLog("Error during startup deduplication: \(error)")
+                            }
                         }
                         await ghostmailApp.updateUserIdentifiers(modelContext: modelContainer.mainContext)
                         await pullMetadataFromCloudKit()
-                        
-                        // Pull metadata from CloudKit so local aliases get notes/website
-                        // from the other device if they arrived during startup.
+
+                        // Retry after a brief delay so we also pick up records the other
+                        // device pushed during startup (mirrors the same pattern used by
+                        // the `.requestCloudKitMetadataPull` observer above).
+                        try? await Task.sleep(nanoseconds: 3_000_000_000)
                         await pullMetadataFromCloudKit()
                     }
                 }
@@ -302,7 +343,7 @@ struct ghostmailApp: App {
                     deepLinkRouter.handle(url: url)
                 }
                 .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { userActivity in
-                    print("🌐 ghostmailApp: onContinueUserActivity called")
+                    debugLog("🌐 ghostmailApp: onContinueUserActivity called")
                     if let url = userActivity.webpageURL {
                         deepLinkRouter.handle(url: url)
                     }
@@ -315,26 +356,36 @@ struct ghostmailApp: App {
                 if iCloudSyncEnabled {
                     Task { @MainActor in
                         try? await Task.sleep(nanoseconds: 800_000_000) // 0.8 s
+                        // Don't dedupe while a sync holds references to alias records
+                        guard !cloudflareClient.isSyncing else { return }
                         do {
                             let deleted = try EmailAlias.deduplicate(in: modelContainer.mainContext)
-                            if deleted > 0 { print("Deduplicated \(deleted) aliases after foreground (iCloud)") }
+                            if deleted > 0 { debugLog("Deduplicated \(deleted) aliases after foreground (iCloud)") }
                         } catch {
-                            print("Foreground deduplication error: \(error)")
+                            debugLog("Foreground deduplication error: \(error)")
                         }
                     }
                 }
-                // Trigger immediate foreground sync for snappy data updates
-                Task {
+                // Trigger immediate foreground sync for snappy data updates. First recover
+                // credentials if the app was launched while the device was locked (Keychain
+                // unreadable), so the sync below runs with real tokens.
+                Task { @MainActor in
+                    cloudflareClient.reloadCredentialsFromKeychainIfNeeded()
                     await performForegroundSyncIfNeeded()
                 }
                 
                 // Ensure timer is running for periodic background updates
                 startUpdateTimer()
                 
-                // Check if there's a pending quick action when scene becomes active
+                // Check if there's a pending quick action when scene becomes active.
+                // Clear the flag synchronously so this and the startup .task can't
+                // both deliver it; delay the post so the subscriber is ready.
                 if appDelegate.pendingCreateQuickAction {
-                    NotificationCenter.default.post(name: .ghostmailOpenCreate, object: nil)
                     appDelegate.pendingCreateQuickAction = false
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 200_000_000) // 0.2 seconds
+                        NotificationCenter.default.post(name: .ghostmailOpenCreate, object: nil)
+                    }
                 }
             } else if newPhase == .background {
                 // Stop timer when in background to save resources
@@ -366,7 +417,7 @@ struct ghostmailApp: App {
     /// Uses a shorter cooldown (30s) than background polling to feel snappy without being excessive.
     @MainActor
     private func performForegroundSyncIfNeeded() async {
-        guard cloudflareClient.isAuthenticated else { return }
+        guard cloudflareClient.isAuthenticated && cloudflareClient.hasValidCredentials else { return }
         guard !isUpdating else { return }
         
         let now = Date()
@@ -390,7 +441,7 @@ struct ghostmailApp: App {
                 do {
                     try await self.cloudflareClient.syncEmailRules(modelContext: modelContext)
                 } catch {
-                    print("Foreground sync email rules failed: \(error)")
+                    debugLog("Foreground sync email rules failed: \(error)")
                 }
             }
             
@@ -417,7 +468,7 @@ struct ghostmailApp: App {
     @MainActor
     private func performBackgroundUpdateIfNeeded() async {
         // Prevent concurrent executions
-        guard cloudflareClient.isAuthenticated else { return }
+        guard cloudflareClient.isAuthenticated && cloudflareClient.hasValidCredentials else { return }
         guard !isUpdating else { return }
         
         let now = Date()
@@ -425,12 +476,12 @@ struct ghostmailApp: App {
         
         // Always run a quick dedupe pass on the timer — iCloud may have delivered
         // records from the other device since the last check
-        if iCloudSyncEnabled {
+        if iCloudSyncEnabled && !cloudflareClient.isSyncing {
             do {
                 let merged = try EmailAlias.deduplicate(in: modelContainer.mainContext)
-                if merged > 0 { print("Background timer dedup merged \(merged) iCloud records") }
+                if merged > 0 { debugLog("Background timer dedup merged \(merged) iCloud records") }
             } catch {
-                print("Background timer dedup error: \(error)")
+                debugLog("Background timer dedup error: \(error)")
             }
         }
         
@@ -453,7 +504,7 @@ struct ghostmailApp: App {
                     await syncEmailStatisticsInBackground()
                 }
             } catch {
-                print("Background update failed: \(error)")
+                debugLog("Background update failed: \(error)")
             }
             
             isUpdating = false
@@ -465,9 +516,9 @@ struct ghostmailApp: App {
     /// Preload email statistics at app startup for faster perceived load time
     /// Uses delta fetching to minimize API calls
     private func preloadEmailStatistics() async {
-        print("App startup: Preloading email statistics...")
+        debugLog("App startup: Preloading email statistics...")
         await syncEmailStatisticsInBackground()
-        print("App startup: Statistics preload complete")
+        debugLog("App startup: Statistics preload complete")
     }
     
     /// Sync email statistics in the background and update the cache
@@ -476,7 +527,7 @@ struct ghostmailApp: App {
     private func syncEmailStatisticsInBackground() async {
         // Prevent concurrent statistics syncing
         guard !isSyncingStatistics else {
-            print("📊 Statistics sync already in progress, skipping")
+            debugLog("📊 Statistics sync already in progress, skipping")
             return
         }
         isSyncingStatistics = true
@@ -498,7 +549,7 @@ struct ghostmailApp: App {
                             forceFull: false
                         )
                     } catch {
-                        print("Background update: Failed to fetch statistics for zone \(zone.zoneId): \(error)")
+                        debugLog("Background update: Failed to fetch statistics for zone \(zone.zoneId): \(error)")
                         return []
                     }
                 }
@@ -517,9 +568,9 @@ struct ghostmailApp: App {
         // Update the cache with fresh statistics
         if !deduplicatedStats.isEmpty {
             StatisticsCache.shared.save(deduplicatedStats)
-            print("Background update: Statistics cache updated with \(deduplicatedStats.count) email addresses")
+            debugLog("Background update: Statistics cache updated with \(deduplicatedStats.count) email addresses")
         } else {
-            print("Background update: No statistics to cache")
+            debugLog("Background update: No statistics to cache")
         }
     }
     
@@ -577,3 +628,15 @@ func withTimeout<T>(seconds: TimeInterval, operation: @escaping () async throws 
 }
 
 struct TimeoutError: Error {}
+
+private struct CloudKitSyncActiveKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    /// The running container's state; changing the preference requires a restart.
+    var cloudKitSyncActive: Bool {
+        get { self[CloudKitSyncActiveKey.self] }
+        set { self[CloudKitSyncActiveKey.self] = newValue }
+    }
+}

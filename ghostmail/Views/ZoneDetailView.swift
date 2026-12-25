@@ -5,14 +5,17 @@ import SwiftData
 struct ZoneDetailView: View {
     @EnvironmentObject private var cloudflareClient: CloudflareClient
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.modelContext) private var modelContext
     @Query(sort: \EmailAlias.emailAddress) private var emailAliases: [EmailAlias]
     
     let zone: CloudflareClient.CloudflareZone
-    @Binding var zoneToRemove: CloudflareClient.CloudflareZone?
-    @Binding var showRemoveZoneAlert: Bool
-    @Binding var zoneToEditToken: CloudflareClient.CloudflareZone?
-    @Binding var zoneToAddToken: CloudflareClient.CloudflareZone?
+    let removeZone: (CloudflareClient.CloudflareZone) -> Void
+    
+    /// Live zone data. `zone` is a value-copy snapshot taken at navigation time,
+    /// so changes made while this view is visible (adding a token, toggling
+    /// subdomains) wouldn't show without re-resolving from the client.
+    private var currentZone: CloudflareClient.CloudflareZone {
+        cloudflareClient.zones.first(where: { $0.zoneId == zone.zoneId }) ?? zone
+    }
     
     // Catch-All state
     @State private var catchAllStatus: CatchAllStatus?
@@ -25,9 +28,14 @@ struct ZoneDetailView: View {
     // Subdomain state
     @State private var showSubdomainError = false
     @State private var subdomainErrorMessage = ""
+
+    // Zone actions
+    @State private var showRemoveZoneAlert = false
+    @State private var showAddTokenSheet = false
+    @State private var showEditTokenSheet = false
     
     private var domainName: String {
-        zone.domainName.isEmpty ? zone.zoneId : zone.domainName
+        currentZone.domainName.isEmpty ? currentZone.zoneId : currentZone.domainName
     }
     
     private var entryCount: Int {
@@ -35,7 +43,7 @@ struct ZoneDetailView: View {
     }
     
     private var isMissingToken: Bool {
-        zone.apiToken.isEmpty
+        currentZone.apiToken.isEmpty
     }
     
     private var catchAllIsEnabled: Bool {
@@ -62,7 +70,7 @@ struct ZoneDetailView: View {
                     .padding(.vertical, 8)
                     
                     Button {
-                        zoneToAddToken = zone
+                        showAddTokenSheet = true
                     } label: {
                         Label("Add API Token", systemImage: "key.fill")
                     }
@@ -159,7 +167,7 @@ struct ZoneDetailView: View {
             if !isMissingToken {
                 Section("Features") {
                     Toggle("Enable Sub-Domains", isOn: Binding(
-                        get: { zone.subdomainsEnabled },
+                        get: { currentZone.subdomainsEnabled },
                         set: { newValue in
                             Task {
                                 do {
@@ -179,13 +187,13 @@ struct ZoneDetailView: View {
             Section("API Token") {
                 if isMissingToken {
                     Button {
-                        zoneToAddToken = zone
+                        showAddTokenSheet = true
                     } label: {
                         Label("Add API Token", systemImage: "key.fill")
                     }
                 } else {
                     Button {
-                        zoneToEditToken = zone
+                        showEditTokenSheet = true
                     } label: {
                         Label("Edit API Token", systemImage: "key.fill")
                     }
@@ -195,7 +203,6 @@ struct ZoneDetailView: View {
             // Danger Zone
             Section {
                 Button(role: .destructive) {
-                    zoneToRemove = zone
                     showRemoveZoneAlert = true
                 } label: {
                     Label("Remove This Zone", systemImage: "trash")
@@ -203,7 +210,7 @@ struct ZoneDetailView: View {
             } header: {
                 Text("Danger Zone")
             } footer: {
-                Text("Removing this zone will delete all local data for aliases under this domain. Your Cloudflare settings will not be affected.")
+                Text("Removing this zone will hide its aliases on this device. Your alias data is preserved and will reappear if you re-add this zone. Your Cloudflare settings are not affected.")
             }
         }
         .navigationTitle(domainName)
@@ -223,6 +230,15 @@ struct ZoneDetailView: View {
         } message: {
             Text(catchAllErrorMessage)
         }
+        .alert("Remove Zone?", isPresented: $showRemoveZoneAlert) {
+            Button("Cancel", role: .cancel) { }
+            Button("Remove", role: .destructive) {
+                removeZone(currentZone)
+                dismiss()
+            }
+        } message: {
+            Text("This will remove \(domainName) from this device. Your alias data (notes, websites, dates) is preserved locally (unless you delete the app) and in iCloud. Your Cloudflare configuration is not affected.")
+        }
         .confirmationDialog("Enable Catch-All", isPresented: $showCatchAllOptions, titleVisibility: .visible) {
             Button("Drop (Discard Emails)") {
                 Task { await updateCatchAll(enabled: true, action: "drop") }
@@ -233,6 +249,12 @@ struct ZoneDetailView: View {
             Button("Cancel", role: .cancel) { }
         } message: {
             Text("Choose what happens to emails sent to addresses that don't have a routing rule.")
+        }
+        .sheet(isPresented: $showAddTokenSheet) {
+            AddZoneTokenSheet(zone: currentZone)
+        }
+        .sheet(isPresented: $showEditTokenSheet) {
+            EditZoneTokenSheet(zone: currentZone)
         }
     }
     
@@ -249,7 +271,7 @@ struct ZoneDetailView: View {
                 catchAllStatus = status
             }
         } catch {
-            print("Failed to fetch catch-all status: \(error)")
+            debugLog("Failed to fetch catch-all status: \(error)")
             await MainActor.run {
                 catchAllStatus = nil
             }

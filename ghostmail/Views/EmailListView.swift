@@ -1,7 +1,6 @@
 import SwiftUI
 import UIKit
 import SwiftData
-import Combine
 
 /// Filter option for destination address
 enum DestinationFilter: Equatable {
@@ -18,11 +17,15 @@ enum DestinationFilter: Equatable {
 
 struct EmailListView: View {
     @Binding var searchText: String
+    /// What the split view's detail column is showing; set by tapping a row or the chart.
+    @Binding var selection: DetailRoute?
     @State private var sortOrder: SortOrder = .cloudflareOrder
     @Query private var emailAliases: [EmailAlias]
     @State private var showingCreateSheet = false
     @State private var showingComposeSheet = false
     @State private var showingSettings = false
+    @State private var showingSMTPSettings = false
+    @State private var showSMTPSetupAlert = false
     @State private var isLoading = false
     @State private var isInitialLoad = true
     @State private var isNetworking = false
@@ -51,14 +54,12 @@ struct EmailListView: View {
     @State private var pendingDomainFilter: DomainFilter = .all
     @State private var pendingStatusFilter: StatusFilter = .all
     
-    // Statistics state
-    @State private var emailStatistics: [EmailStatistic] = []
+    // Statistics state. `emailStatistics` is owned by ContentView so the split view's
+    // detail column (weekly / daily drill-downs) shows the same filtered data.
+    @Binding var emailStatistics: [EmailStatistic]
     @State private var isLoadingStatistics = false
     @State private var isUsingCachedStatistics = false
     @AppStorage("showAnalytics") private var showAnalytics: Bool = false
-    @State private var selectedDate: Date?
-    @State private var showDailyEmails = false
-    @State private var showWeeklyEmails = false
     @State private var lastCacheCheckTime: Date = .distantPast
     
     // Missing token detection state (for iCloud restore scenarios)
@@ -148,9 +149,16 @@ struct EmailListView: View {
         }
     }
 
-    init(searchText: Binding<String>, needsRefresh: Binding<Bool>) {
+    init(
+        searchText: Binding<String>,
+        needsRefresh: Binding<Bool>,
+        selection: Binding<DetailRoute?>,
+        emailStatistics: Binding<[EmailStatistic]>
+    ) {
         self._searchText = searchText
         self._needsRefresh = needsRefresh
+        self._selection = selection
+        self._emailStatistics = emailStatistics
         // Filter out logged out aliases
         self._emailAliases = Query(filter: #Predicate<EmailAlias> { alias in
             alias.isLoggedOut == false
@@ -252,7 +260,8 @@ struct EmailListView: View {
             case .all:
                 matchesDestination = true
             case .address(let addr):
-                matchesDestination = alias.forwardTo == addr
+                // Email addresses are case-insensitive
+                matchesDestination = alias.forwardTo.caseInsensitiveCompare(addr) == .orderedSame
             }
             guard matchesDestination else { return false }
             
@@ -332,9 +341,9 @@ struct EmailListView: View {
             // Treat user-initiated cancellations and timeouts as non-fatal
             // Timeouts are common when returning from background as the network wakes up
             if isNonFatalNetworkError(error) {
-                print("Refresh failed with non-fatal error (ignored): \(error.localizedDescription)")
+                debugLog("Refresh failed with non-fatal error (ignored): \(error.localizedDescription)")
             } else {
-                print("Error during refresh: \(error)")
+                debugLog("Error during refresh: \(error)")
                 self.error = error
                 self.showError = true
             }
@@ -393,9 +402,9 @@ struct EmailListView: View {
         // Fast local deduplication first
         do {
             let deleted = try EmailAlias.deduplicate(in: modelContext)
-            if deleted > 0 { print("Deduplicated \(deleted) aliases during refresh") }
+            if deleted > 0 { debugLog("Deduplicated \(deleted) aliases during refresh") }
         } catch {
-            print("Error during refresh deduplication: \(error)")
+            debugLog("Error during refresh deduplication: \(error)")
         }
         
         // Run alias sync and statistics fetch in parallel for faster refresh
@@ -418,12 +427,12 @@ struct EmailListView: View {
         
         // Prevent concurrent statistics loads
         guard !isLoadingStatistics else {
-            print("Statistics load already in progress, skipping")
+            debugLog("Statistics load already in progress, skipping")
             return
         }
         
         // Check cache freshness BEFORE setting loading state to avoid spinner flicker
-        if useCache, let cached = StatisticsCache.shared.load() {
+        if useCache, let cached = await StatisticsCache.shared.loadAsync() {
             let cacheTimestamp = UserDefaults.standard.object(forKey: "EmailStatisticsCacheTimestamp") as? Date
             
             // Update last check time
@@ -433,7 +442,7 @@ struct EmailListView: View {
             
             // If cache is fresh, just use it without showing loading state
             if !cached.isStale {
-                print("📊 Cache is fresh, skipping network fetch")
+                debugLog("📊 Cache is fresh, skipping network fetch")
                 
                 // Only update if data actually changed to prevent unnecessary re-renders
                 let newFiltered = filterStatistics(cached.statistics)
@@ -467,7 +476,7 @@ struct EmailListView: View {
                 }
             }
             
-            print("📊 Cache is stale, fetching fresh data while showing cached")
+            debugLog("📊 Cache is stale, fetching fresh data while showing cached")
         }
         
         // Set loading state only when we need to fetch from network
@@ -489,7 +498,7 @@ struct EmailListView: View {
                             forceFull: forceFull
                         )
                     } catch {
-                        print("Error fetching statistics for zone \(zone.zoneId): \(error)")
+                        debugLog("Error fetching statistics for zone \(zone.zoneId): \(error)")
                         return []
                     }
                 }
@@ -521,7 +530,7 @@ struct EmailListView: View {
             }
         } else {
             // Network fetch returned empty - keep showing cached data if we have it
-            print("📊 Network fetch returned empty, keeping cached data")
+            debugLog("📊 Network fetch returned empty, keeping cached data")
             await MainActor.run {
                 self.isLoadingStatistics = false
                 // Don't clear isUsingCachedStatistics if we're still showing cached data
@@ -643,7 +652,7 @@ struct EmailListView: View {
         
         // If cache has been updated since we last checked, reload from cache
         if cacheTimestamp > lastCacheCheckTime {
-            print("Statistics cache updated, reloading data...")
+            debugLog("Statistics cache updated, reloading data...")
             lastCacheCheckTime = cacheTimestamp
             
             Task {
@@ -656,7 +665,7 @@ struct EmailListView: View {
     private func loadStatisticsFromCache() async {
         guard showAnalytics else { return }
         
-        guard let cached = StatisticsCache.shared.load() else {
+        guard let cached = await StatisticsCache.shared.loadAsync() else {
             return
         }
         
@@ -667,14 +676,14 @@ struct EmailListView: View {
             zip(newFiltered, emailStatistics).contains { $0.emailAddress != $1.emailAddress || $0.count != $1.count }
         
         guard hasChanged else {
-            print("📊 Statistics unchanged, skipping update")
+            debugLog("📊 Statistics unchanged, skipping update")
             return
         }
         
         await MainActor.run {
             self.unfilteredStatistics = cached.statistics
             self.emailStatistics = newFiltered
-            print("Statistics refreshed from updated cache (\(cached.statistics.count) addresses)")
+            debugLog("Statistics refreshed from updated cache (\(cached.statistics.count) addresses)")
         }
     }
     
@@ -694,7 +703,7 @@ struct EmailListView: View {
                     await refreshAction()
                 }
             } else {
-                List {
+                List(selection: $selection) {
                     // Chart Section - always show when analytics enabled (even with no data)
                     if showAnalytics {
                         if !isLoadingStatistics || !emailStatistics.isEmpty {
@@ -702,7 +711,7 @@ struct EmailListView: View {
                             Section {
                                 // Chart header row (not pinned - part of content)
                                 Button {
-                                    showWeeklyEmails = true
+                                    selection = .weekly
                                 } label: {
                                     HStack {
                                         // Left side: 7-Day Trend with chart icon
@@ -742,8 +751,7 @@ struct EmailListView: View {
                                     statistics: emailStatistics,
                                     showTotalBadge: false,
                                     onDayTapped: { date in
-                                        selectedDate = date
-                                        showDailyEmails = true
+                                        selection = .daily(date)
                                     }
                                 )
                                 .frame(height: 148)
@@ -793,17 +801,6 @@ struct EmailListView: View {
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
-                .navigationDestination(for: EmailAlias.self) { email in
-                    EmailDetailView(email: email, needsRefresh: $needsRefresh)
-                }
-                .navigationDestination(isPresented: $showDailyEmails) {
-                    if let date = selectedDate {
-                        DailyEmailsView(date: date, statistics: emailStatistics)
-                    }
-                }
-                .navigationDestination(isPresented: $showWeeklyEmails) {
-                    WeeklyEmailsView(statistics: emailStatistics)
-                }
                 .refreshable {
                     await refreshAction()
                 }
@@ -815,7 +812,7 @@ struct EmailListView: View {
                     Spacer()
                     Menu {
                         Button {
-                            showingComposeSheet = true
+                            openComposeIfSMTPConfigured()
                         } label: {
                             Label("Send Mail", systemImage: "paperplane")
                         }
@@ -863,7 +860,7 @@ struct EmailListView: View {
 
     @ToolbarContentBuilder
     private var mainToolbar: some ToolbarContent {
-        ToolbarItem(placement: .navigationBarLeading) {
+        ToolbarItem(placement: .navigation) {
             Menu {
                 // Sort option
                 Picker("Sort Order", selection: $sortOrder) {
@@ -906,14 +903,19 @@ struct EmailListView: View {
             )
     }
     
-    @ViewBuilder
-    private var bodyContent: some View {
+    /// Split from `bodyContent` so the compiler can type-check the main list chrome separately from lifecycle modifiers.
+    private var contentWithNavigationChrome: some View {
         content
             .background(Color(.systemBackground).ignoresSafeArea())
             .preferredColorScheme(themeColorScheme)
             .toolbar { mainToolbar }
             .navigationTitle("\(sortedEmails.count) Email Alias\(sortedEmails.count == 1 ? "" : "es")")
             .searchable(text: $searchText, prompt: "Search emails or websites")
+    }
+
+    @ViewBuilder
+    private var bodyContent: some View {
+        contentWithNavigationChrome
             .onChange(of: sortOrder) { _, newValue in
                 persistSortOrder(newValue)
             }
@@ -938,6 +940,9 @@ struct EmailListView: View {
             }
             .sheet(isPresented: $showingSettings) {
                 SettingsView()
+            }
+            .sheet(isPresented: $showingSMTPSettings) {
+                SMTPSettingsView()
             }
             .sheet(isPresented: $showFilterSheet) {
                 FilterSheetView(
@@ -965,6 +970,14 @@ struct EmailListView: View {
             } message: { error in
                 Text(error.localizedDescription)
             }
+            .alert("SMTP Server Required", isPresented: $showSMTPSetupAlert) {
+                Button("Settings") {
+                    showingSMTPSettings = true
+                }
+                Button("Cancel", role: .cancel) { }
+            } message: {
+                Text("Configure SMTP email sending in Settings before sending mail.")
+            }
             .task {
                 await initialLoad()
             }
@@ -979,6 +992,13 @@ struct EmailListView: View {
             .onChange(of: cloudflareClient.zones) { _, _ in
                 Task {
                     await handleZoneChange()
+                }
+            }
+            .onChange(of: cloudflareClient.keychainWasUnavailable) { _, unavailable in
+                // Keychain became readable again (device unlocked): run the
+                // missing-token check that was deferred during a locked launch.
+                if !unavailable {
+                    checkForMissingTokens()
                 }
             }
             .onAppear {
@@ -1003,6 +1023,15 @@ struct EmailListView: View {
         )
     }
     
+    private func openComposeIfSMTPConfigured() {
+        guard SMTPService.shared.loadSettings()?.isValid == true else {
+            showSMTPSetupAlert = true
+            return
+        }
+        
+        showingComposeSheet = true
+    }
+    
     private func initialLoad() async {
         // Ensure we have forwarding addresses ready for the filter picker
         do {
@@ -1012,7 +1041,7 @@ struct EmailListView: View {
                 try await cloudflareClient.ensureForwardingAddressesLoaded()
             }
         } catch {
-            print("Error loading forwarding addresses for list view: \(error)")
+            debugLog("Error loading forwarding addresses for list view: \(error)")
         }
         
         // Show loading spinner only on truly empty initial load
@@ -1042,6 +1071,11 @@ struct EmailListView: View {
     /// Check if any configured zones are missing their API tokens
     /// This can happen when restoring from iCloud backup since tokens are stored in Keychain
     private func checkForMissingTokens() {
+        // Empty tokens while the Keychain is unreadable (device locked during a
+        // background launch) don't mean the tokens are gone. Skip without marking
+        // the check as done; it re-runs when `keychainWasUnavailable` clears.
+        guard !cloudflareClient.keychainWasUnavailable else { return }
+        
         // Only check once per app session to avoid repeatedly prompting
         guard !hasCheckedForMissingTokens else { return }
         hasCheckedForMissingTokens = true
@@ -1066,7 +1100,7 @@ struct EmailListView: View {
                 try await cloudflareClient.refreshForwardingAddresses()
             }
         } catch {
-            print("Error refreshing addresses after zone change: \(error)")
+            debugLog("Error refreshing addresses after zone change: \(error)")
         }
         await refreshEmailRules()
     }
@@ -1210,7 +1244,7 @@ private struct EmailListRowLink: View {
     let onCopied: (String) -> Void
 
     var body: some View {
-        NavigationLink(value: email) {
+        NavigationLink(value: DetailRoute.alias(email.persistentModelID)) {
             EmailRowView(email: email) {
                 let generator = UIImpactFeedbackGenerator(style: .heavy)
                 generator.impactOccurred()
@@ -1250,7 +1284,7 @@ private struct FilterSheetView: View {
     @EnvironmentObject private var cloudflareClient: CloudflareClient
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             List {
                 Section(header: Text("Destination Address")) {
                     Button(action: { pendingDestinationFilter = .all }) {

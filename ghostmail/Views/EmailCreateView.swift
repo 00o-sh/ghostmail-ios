@@ -38,10 +38,6 @@ struct EmailCreateView: View {
         }
     }
 
-    private var hasMultipleZones: Bool {
-        cloudflareClient.zones.count > 1
-    }
-
     private var selectedZone: CloudflareClient.CloudflareZone? {
         cloudflareClient.zones.first(where: { $0.zoneId == selectedZoneId })
     }
@@ -188,7 +184,7 @@ struct EmailCreateView: View {
                     Button("Create") {
                         createEmailAlias()
                     }
-                    .disabled(username.isEmpty || isLoading)
+                    .disabled(username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || forwardTo.isEmpty || isLoading)
                 }
             }
             .disabled(isLoading)
@@ -206,10 +202,10 @@ struct EmailCreateView: View {
             if forwardTo.isEmpty {
                 let defaultAddress = cloudflareClient.currentDefaultForwardingAddress
                 if !defaultAddress.isEmpty {
-                    print("Setting forwarding address to default from settings: \(defaultAddress)")
+                    debugLog("Setting forwarding address to default from settings: \(defaultAddress)")
                     forwardTo = defaultAddress
                 } else {
-                    print("No default forwarding address set in settings.")
+                    debugLog("No default forwarding address set in settings.")
                 }
             }
 
@@ -319,7 +315,7 @@ struct EmailCreateView: View {
                         }
                     }
                 } catch {
-                    print("AI generation failed: \(error)")
+                    debugLog("AI generation failed: \(error)")
                     // Silently fail - user can just type manually
                 }
             }
@@ -328,8 +324,10 @@ struct EmailCreateView: View {
     }
     
     private func createEmailAlias() {
+        // Guard before spawning the Task so a rapid double-tap can't start two creates
+        guard !isLoading else { return }
+        isLoading = true
         Task {
-            isLoading = true
             do {
                 // Use the selected domain (which could be main domain or subdomain)
                 let domain = selectedDomain.isEmpty ? selectedDomainFallback : selectedDomain
@@ -337,7 +335,7 @@ struct EmailCreateView: View {
                 // Resolve target zone based on the selected domain
                 let zone = zoneForSelectedDomain ?? cloudflareClient.zones.first(where: { $0.zoneId == cloudflareClient.zoneId })
 
-                let fullEmailAddress = "\(username)@\(domain)"
+                let fullEmailAddress = "\(username.trimmingCharacters(in: .whitespacesAndNewlines))@\(domain)"
                 let rule: EmailRule
                 if let z = zone {
                     rule = try await cloudflareClient.createEmailRule(emailAddress: fullEmailAddress, forwardTo: forwardTo, in: z)
