@@ -7,6 +7,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var cloudflareClient: CloudflareClient
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.cloudKitSyncActive) private var cloudKitSyncActive
     @Query(sort: \EmailAlias.emailAddress) private var emailAliases: [EmailAlias]
     @State private var selectedDefaultAddress: String = ""
     @AppStorage("showWebsitesInList") private var showWebsites: Bool = true
@@ -15,14 +16,19 @@ struct SettingsView: View {
     @AppStorage("themePreference") private var themePreferenceRaw: String = "Auto"
     @State private var showFileImporter = false
     @State private var showExportDialog = false
+    @State private var exportURL: URL?
     @State private var importError: Error?
     @State private var showImportError = false
     @State private var showImportConfirmation = false
     @State private var pendingImportURL: URL?
     @State private var isLoading = false
     @AppStorage("iCloudSyncEnabled") private var iCloudSyncEnabled: Bool = true
-    @State private var showDisableSyncConfirmation = false
     @State private var showDeleteICloudDataConfirmation = false
+    @State private var isDeletingICloudData = false
+    @State private var iCloudDeletionError: Error?
+    @State private var showICloudDeletionError = false
+    @State private var iCloudDeletionMessage = ""
+    @State private var showICloudDeletionSuccess = false
     @State private var showRestartAlert = false
     @State private var skippedDomains: [String] = []
     @State private var showSkippedAlert = false
@@ -30,11 +36,7 @@ struct SettingsView: View {
     @State private var showAddZoneSheet = false
     @AppStorage("defaultZoneId") private var defaultZoneId: String = ""
     @AppStorage("defaultDomain") private var defaultDomain: String = ""
-    @State private var zoneToRemove: CloudflareClient.CloudflareZone? = nil
-    @State private var showRemoveZoneAlert: Bool = false
     @AppStorage("showAnalytics") private var showAnalytics: Bool = false
-    @State private var zoneToEditToken: CloudflareClient.CloudflareZone? = nil
-    @State private var zoneToAddToken: CloudflareClient.CloudflareZone? = nil
     
     init() {
         // Initialize selectedDefaultAddress with the current saved value
@@ -73,31 +75,150 @@ struct SettingsView: View {
         if let z = cloudflareClient.zones.first(where: { $0.domainName.lowercased() == domain }) {
             return z
         }
+        // Subdomain aliases belong to their parent zone
+        if let z = cloudflareClient.zones.first(where: { zone in
+            zone.subdomains.contains(where: { $0.lowercased() == domain })
+        }) {
+            return z
+        }
         return nil
     }
     
     private func exportToCSV() {
         let allowedZoneIds = Set(cloudflareClient.zones.map { $0.zoneId.trimmingCharacters(in: .whitespacesAndNewlines) })
         let filtered = emailAliases.filter { allowedZoneIds.contains($0.zoneId.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        let csvString = "Email Address,Website,Notes,Created,Enabled,Forward To,Action Type\n" + filtered.map { alias in
+        let rows = [["Email Address", "Website", "Notes", "Created", "Enabled", "Forward To", "Action Type"]] + filtered.map { alias in
             let createdStr = alias.created?.ISO8601Format() ?? ""
-            return "\(alias.emailAddress),\(alias.website),\(alias.notes),\(createdStr),\(alias.isEnabled),\(alias.forwardTo),\(alias.actionType.rawValue)"
-        }.joined(separator: "\n")
+            return [
+                alias.emailAddress,
+                alias.website,
+                alias.notes,
+                createdStr,
+                String(alias.isEnabled),
+                alias.forwardTo,
+                alias.actionType.rawValue
+            ]
+        }
+        let csvString = rows
+            .map { $0.map(csvEscapedField).joined(separator: ",") }
+            .joined(separator: "\n") + "\n"
         
-        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("ghostmail_backup.csv")
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ghostmail_backup-\(UUID().uuidString).csv")
         do {
-            try csvString.write(to: tempURL, atomically: true, encoding: .utf8)
+            try Data(csvString.utf8).write(to: tempURL, options: [.atomic, .completeFileProtection])
+            exportURL = tempURL
             showExportDialog = true
         } catch {
-            print("Export error: \(error)")
+            debugLog("Export error: \(error)")
         }
+    }
+
+    private func cleanupExportFile() {
+        if let exportURL {
+            try? FileManager.default.removeItem(at: exportURL)
+        }
+        exportURL = nil
+    }
+
+    private func csvEscapedField(_ field: String) -> String {
+        guard field.contains(",") || field.contains("\"") || field.contains("\n") || field.contains("\r") else {
+            return field
+        }
+        return "\"\(field.replacingOccurrences(of: "\"", with: "\"\""))\""
+    }
+
+    private func parseCSVRows(_ csvString: String) -> [[String]] {
+        let characters = Array(csvString)
+        var rows: [[String]] = []
+        var row: [String] = []
+        var field = ""
+        var isQuoted = false
+        var index = 0
+
+        while index < characters.count {
+            let character = characters[index]
+
+            if isQuoted {
+                if character == "\"" {
+                    if index + 1 < characters.count, characters[index + 1] == "\"" {
+                        field.append("\"")
+                        index += 1
+                    } else {
+                        isQuoted = false
+                    }
+                } else {
+                    field.append(character)
+                }
+            } else {
+                switch character {
+                case "\"":
+                    if field.isEmpty {
+                        isQuoted = true
+                    } else {
+                        field.append(character)
+                    }
+                case ",":
+                    row.append(field)
+                    field = ""
+                case "\n":
+                    row.append(field)
+                    rows.append(row)
+                    row = []
+                    field = ""
+                case "\r":
+                    row.append(field)
+                    rows.append(row)
+                    row = []
+                    field = ""
+                    if index + 1 < characters.count, characters[index + 1] == "\n" {
+                        index += 1
+                    }
+                default:
+                    field.append(character)
+                }
+            }
+
+            index += 1
+        }
+
+        if !field.isEmpty || !row.isEmpty {
+            row.append(field)
+            rows.append(row)
+        }
+
+        return rows
     }
     
     private func showCSVImporter() {
         showFileImporter = true
     }
+
+    private func removeZone(_ zone: CloudflareClient.CloudflareZone) {
+        let targetZoneId = zone.zoneId.trimmingCharacters(in: .whitespacesAndNewlines)
+        for alias in emailAliases where alias.zoneId == targetZoneId {
+            alias.isLoggedOut = true
+        }
+        try? modelContext.save()
+        cloudflareClient.removeZone(zoneId: targetZoneId)
+        if defaultZoneId == targetZoneId {
+            defaultZoneId = cloudflareClient.zoneId
+        }
+
+        // Clear domain filter if it was filtering on a domain from the removed zone.
+        let ud = UserDefaults.standard
+        if let filterDomain = ud.string(forKey: "EmailListView.domainFilterDomain") {
+            if zone.domainName.lowercased() == filterDomain.lowercased() ||
+               zone.subdomains.contains(where: { $0.lowercased() == filterDomain.lowercased() }) {
+                ud.set("all", forKey: "EmailListView.domainFilterType")
+                ud.removeObject(forKey: "EmailListView.domainFilterDomain")
+            }
+        }
+    }
     
     private func importFromCSV(url: URL) {
+        // Parse the file synchronously while we hold security-scoped access
+        let rows: [[String]]
         do {
             let securityScoped = url.startAccessingSecurityScopedResource()
             defer {
@@ -107,176 +228,214 @@ struct SettingsView: View {
             }
             
             let csvString = try String(contentsOf: url, encoding: .utf8)
-            let rows = csvString.components(separatedBy: .newlines)
-            
-            // Build set of allowed domains (primary + additional zones + subdomains)
-            var allowedDomains = Set<String>()
-            // Add primary zone domain
-            if !cloudflareClient.domainName.isEmpty {
-                allowedDomains.insert(cloudflareClient.domainName.lowercased())
+            rows = parseCSVRows(csvString)
+        } catch {
+            debugLog("Import error: \(error)")
+            importError = error
+            showImportError = true
+            return
+        }
+        
+        // Build set of allowed domains (primary + additional zones + subdomains)
+        var allowedDomains = Set<String>()
+        // Add primary zone domain
+        if !cloudflareClient.domainName.isEmpty {
+            allowedDomains.insert(cloudflareClient.domainName.lowercased())
+        }
+        // Add additional zones
+        for zone in cloudflareClient.zones {
+            if !zone.domainName.isEmpty {
+                allowedDomains.insert(zone.domainName.lowercased())
             }
-            // Add additional zones
-            for zone in cloudflareClient.zones {
-                if !zone.domainName.isEmpty {
-                    allowedDomains.insert(zone.domainName.lowercased())
-                }
-                // Add subdomains
-                for sub in zone.subdomains {
-                    allowedDomains.insert(sub.lowercased())
-                }
+            // Add subdomains
+            for sub in zone.subdomains {
+                allowedDomains.insert(sub.lowercased())
+            }
+        }
+        
+        struct ImportRow {
+            let emailAddress: String
+            let website: String
+            let notes: String
+            let created: Date?
+            let isEnabled: Bool
+            let forwardTo: String
+            let actionType: EmailRuleActionType
+        }
+        
+        var skipped = Set<String>()
+        var importRows: [ImportRow] = []
+        let dateFormatter = ISO8601DateFormatter()
+        
+        // Skip header row
+        for fields in rows.dropFirst() where !fields.allSatisfy({ $0.isEmpty }) {
+            guard fields.count >= 6 else { continue }
+            
+            let emailAddress = fields[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            
+            // Parse action type (optional 7th column, defaults to "forward" for backward compatibility)
+            let actionType: EmailRuleActionType
+            if fields.count >= 7 {
+                let actionRaw = fields[6].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                actionType = EmailRuleActionType(rawValue: actionRaw) ?? .forward
+            } else {
+                actionType = .forward
             }
             
-            var skipped = Set<String>()
+            // Extract domain from email
+            let emailParts = emailAddress.split(separator: "@")
+            guard emailParts.count == 2 else { continue }
+            let domain = String(emailParts[1]).lowercased()
             
-            // Skip header row
-            for row in rows.dropFirst() where !row.isEmpty {
-                let fields = row.components(separatedBy: ",")
-                guard fields.count >= 6 else { continue }
-                
-                let emailAddress = fields[0].trimmingCharacters(in: .whitespacesAndNewlines)
-                let website = fields[1].trimmingCharacters(in: .whitespacesAndNewlines)
-                let notes = fields[2].trimmingCharacters(in: .whitespacesAndNewlines)
-                let created = ISO8601DateFormatter().date(from: fields[3].trimmingCharacters(in: .whitespacesAndNewlines))
-                let isEnabled = fields[4].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
-                let forwardTo = fields[5].trimmingCharacters(in: .whitespacesAndNewlines)
-                
-                // Parse action type (optional 7th column, defaults to "forward" for backward compatibility)
-                let actionType: EmailRuleActionType
-                if fields.count >= 7 {
-                    let actionRaw = fields[6].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    actionType = EmailRuleActionType(rawValue: actionRaw) ?? .forward
-                } else {
-                    actionType = .forward
-                }
-                
-                // Extract domain from email
-                let emailParts = emailAddress.split(separator: "@")
-                guard emailParts.count == 2 else { continue }
-                let domain = String(emailParts[1]).lowercased()
-                
-                // Check if domain is allowed
-                if !allowedDomains.contains(domain) {
-                    skipped.insert(domain)
-                    continue
-                }
-                
+            // Check if domain is allowed
+            if !allowedDomains.contains(domain) {
+                skipped.insert(domain)
+                continue
+            }
+            
+            importRows.append(ImportRow(
+                emailAddress: emailAddress,
+                website: fields[1].trimmingCharacters(in: .whitespacesAndNewlines),
+                notes: fields[2].trimmingCharacters(in: .whitespacesAndNewlines),
+                created: dateFormatter.date(from: fields[3].trimmingCharacters(in: .whitespacesAndNewlines)),
+                isEnabled: fields[4].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true",
+                forwardTo: fields[5].trimmingCharacters(in: .whitespacesAndNewlines),
+                actionType: actionType
+            ))
+        }
+        
+        if !skipped.isEmpty {
+            skippedDomains = Array(skipped).sorted()
+            showSkippedAlert = true
+        }
+        
+        guard !importRows.isEmpty else { return }
+        
+        // Process rows one at a time in a single main-actor task. SwiftData's
+        // ModelContext is not thread-safe, so mutations and the final save must
+        // never run concurrently (the previous per-row detached Tasks could).
+        Task { @MainActor in
+            var firstError: Error?
+            
+            for row in importRows {
                 // Check if alias already exists
-                if let existingAlias = emailAliases.first(where: { $0.emailAddress == emailAddress }) {
+                if let existingAlias = emailAliases.first(where: { $0.emailAddress == row.emailAddress }) {
                     // Update existing alias
-                    existingAlias.website = website
-                    existingAlias.notes = notes
-                    existingAlias.isEnabled = isEnabled
-                    existingAlias.forwardTo = forwardTo
-                    existingAlias.created = created  // Always overwrite the created date, even if nil
-                    existingAlias.actionType = actionType
+                    existingAlias.website = row.website
+                    existingAlias.notes = row.notes
+                    existingAlias.isEnabled = row.isEnabled
+                    existingAlias.forwardTo = row.forwardTo
+                    existingAlias.created = row.created  // Always overwrite the created date, even if nil
+                    existingAlias.actionType = row.actionType
                     
                     // Update Cloudflare if we have a tag, using the alias' zone if available
                     if let tag = existingAlias.cloudflareTag {
                         // Prefer the zone recorded on the alias; otherwise infer by email domain
                         let zone: CloudflareClient.CloudflareZone? =
                             cloudflareClient.zones.first(where: { !$0.zoneId.isEmpty && $0.zoneId == existingAlias.zoneId })
-                            ?? zoneForEmailAddress(emailAddress)
-
+                            ?? zoneForEmailAddress(row.emailAddress)
+                        
                         // Align local alias zone if we could resolve it
                         if let z = zone { existingAlias.zoneId = z.zoneId }
-
-                        Task {
+                        
+                        do {
                             if let z = zone {
                                 try await cloudflareClient.updateEmailRule(
                                     tag: tag,
-                                    emailAddress: emailAddress,
-                                    isEnabled: isEnabled,
-                                    forwardTo: forwardTo,
+                                    emailAddress: row.emailAddress,
+                                    isEnabled: row.isEnabled,
+                                    forwardTo: row.forwardTo,
                                     in: z,
-                                    actionType: actionType.rawValue
+                                    actionType: row.actionType.rawValue
                                 )
                             } else {
                                 // Fallback to current primary zone
                                 try await cloudflareClient.updateEmailRule(
                                     tag: tag,
-                                    emailAddress: emailAddress,
-                                    isEnabled: isEnabled,
-                                    forwardTo: forwardTo,
-                                    actionType: actionType.rawValue
+                                    emailAddress: row.emailAddress,
+                                    isEnabled: row.isEnabled,
+                                    forwardTo: row.forwardTo,
+                                    actionType: row.actionType.rawValue
                                 )
                             }
+                        } catch {
+                            debugLog("Error updating Cloudflare rule for \(row.emailAddress): \(error)")
+                            if firstError == nil { firstError = error }
                         }
                     }
                 } else {
                     // Create new Cloudflare rule first
-                    Task {
-                        do {
-                            // Choose zone by email domain when possible
-                            let zone = zoneForEmailAddress(emailAddress)
-                            let rule: EmailRule
-                            if let z = zone {
-                                rule = try await cloudflareClient.createEmailRule(
-                                    emailAddress: emailAddress,
-                                    forwardTo: forwardTo,
-                                    in: z
-                                )
-                                // Update if disabled or non-forward action type
-                                if isEnabled == false || actionType != .forward {
-                                    try await cloudflareClient.updateEmailRule(
-                                        tag: rule.tag,
-                                        emailAddress: emailAddress,
-                                        isEnabled: isEnabled,
-                                        forwardTo: forwardTo,
-                                        in: z,
-                                        actionType: actionType.rawValue
-                                    )
-                                }
-                            } else {
-                                rule = try await cloudflareClient.createEmailRule(
-                                    emailAddress: emailAddress,
-                                    forwardTo: forwardTo
-                                )
-                                // Update if disabled or non-forward action type
-                                if isEnabled == false || actionType != .forward {
-                                    try await cloudflareClient.updateEmailRule(
-                                        tag: rule.tag,
-                                        emailAddress: emailAddress,
-                                        isEnabled: isEnabled,
-                                        forwardTo: forwardTo,
-                                        actionType: actionType.rawValue
-                                    )
-                                }
-                            }
-                            
-                            // Create new alias with Cloudflare tag and zone attribution
-                            let newAlias = EmailAlias(
-                                emailAddress: emailAddress,
-                                forwardTo: forwardTo,
-                                isManuallyCreated: created != nil,
-                                zoneId: zone?.zoneId ?? cloudflareClient.zoneId,
-                                actionType: actionType
+                    do {
+                        // Choose zone by email domain when possible
+                        let zone = zoneForEmailAddress(row.emailAddress)
+                        let rule: EmailRule
+                        if let z = zone {
+                            rule = try await cloudflareClient.createEmailRule(
+                                emailAddress: row.emailAddress,
+                                forwardTo: row.forwardTo,
+                                in: z
                             )
-                            newAlias.website = website
-                            newAlias.notes = notes
-                            newAlias.created = created  // This will be nil if not in CSV
-                            newAlias.isEnabled = isEnabled
-                            newAlias.cloudflareTag = rule.tag
-                            modelContext.insert(newAlias)
-                            try modelContext.save()
-                        } catch {
-                            print("Error creating Cloudflare rule for \(emailAddress): \(error)")
-                            importError = error
-                            showImportError = true
+                            // Update if disabled or non-forward action type
+                            if row.isEnabled == false || row.actionType != .forward {
+                                try await cloudflareClient.updateEmailRule(
+                                    tag: rule.tag,
+                                    emailAddress: row.emailAddress,
+                                    isEnabled: row.isEnabled,
+                                    forwardTo: row.forwardTo,
+                                    in: z,
+                                    actionType: row.actionType.rawValue
+                                )
+                            }
+                        } else {
+                            rule = try await cloudflareClient.createEmailRule(
+                                emailAddress: row.emailAddress,
+                                forwardTo: row.forwardTo
+                            )
+                            // Update if disabled or non-forward action type
+                            if row.isEnabled == false || row.actionType != .forward {
+                                try await cloudflareClient.updateEmailRule(
+                                    tag: rule.tag,
+                                    emailAddress: row.emailAddress,
+                                    isEnabled: row.isEnabled,
+                                    forwardTo: row.forwardTo,
+                                    actionType: row.actionType.rawValue
+                                )
+                            }
                         }
+                        
+                        // Create new alias with Cloudflare tag and zone attribution
+                        let newAlias = EmailAlias(
+                            emailAddress: row.emailAddress,
+                            forwardTo: row.forwardTo,
+                            isManuallyCreated: row.created != nil,
+                            zoneId: zone?.zoneId ?? cloudflareClient.zoneId,
+                            actionType: row.actionType
+                        )
+                        newAlias.website = row.website
+                        newAlias.notes = row.notes
+                        newAlias.created = row.created  // This will be nil if not in CSV
+                        newAlias.isEnabled = row.isEnabled
+                        newAlias.cloudflareTag = rule.tag
+                        modelContext.insert(newAlias)
+                    } catch {
+                        debugLog("Error creating Cloudflare rule for \(row.emailAddress): \(error)")
+                        if firstError == nil { firstError = error }
                     }
                 }
             }
             
-            if !skipped.isEmpty {
-                skippedDomains = Array(skipped).sorted()
-                showSkippedAlert = true
+            // Save once after all rows are processed
+            do {
+                try modelContext.save()
+            } catch {
+                debugLog("Import save error: \(error)")
+                if firstError == nil { firstError = error }
             }
             
-            try modelContext.save()
-        } catch {
-            print("Import error: \(error)")
-            importError = error
-            showImportError = true
+            if let error = firstError {
+                importError = error
+                showImportError = true
+            }
         }
     }
     
@@ -285,9 +444,12 @@ struct SettingsView: View {
             // Enable iCloud sync
             enableICloudSync()
         } else {
-            // Just disable sync without deleting data
+            // Just disable sync without deleting data. The ModelContainer was created
+            // at launch with CloudKit mirroring, so the change only takes effect after
+            // a restart — same as when enabling.
             iCloudSyncEnabled = false
             try? modelContext.save()
+            showRestartAlert = true
         }
     }
     
@@ -304,167 +466,43 @@ struct SettingsView: View {
         exit(0)
     }
     
-    // (Removed debug/testing helper functions related to CloudKit testing and diagnostics)
-    
-    private func disableICloudSync() {
-        // Update app storage setting
-        iCloudSyncEnabled = false
-        
-        // Update UI to show loading state
-        isLoading = true
-        
-        Task {
-            // Delete CloudKit data for the current Zone ID only
-            let container = CKContainer.default()
-            let database = container.privateCloudDatabase
+    private func deleteICloudData() {
+        guard !isDeletingICloudData, !iCloudSyncEnabled else { return }
+        // The preference can be off while the running store still mirrors iCloud.
+        // Restart first to preserve this device's local copies during deletion.
+        guard !cloudKitSyncActive else {
+            showRestartAlert = true
+            return
+        }
 
+        let targetZoneID = primaryZoneId
+        isDeletingICloudData = true
+        UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+
+        Task { @MainActor in
+            defer { isDeletingICloudData = false }
             do {
-                // First, mark all local data as not syncing to prevent re-upload
-                try modelContext.save()
-
-                // Ensure we have a zoneId to target; we must not delete zones for other accounts
-                let targetZoneFragment = cloudflareClient.zoneId.trimmingCharacters(in: .whitespacesAndNewlines)
-                if targetZoneFragment.isEmpty {
-                    print("No Cloudflare zoneId available – skipping iCloud zone deletion to avoid accidental data loss")
-                    await MainActor.run { isLoading = false }
-                    return
-                }
-
-                // Fetch all zones but only attempt to delete those that appear to belong to the current Cloudflare zone
-                var allZones: [CKRecordZone] = []
-
-                // Retry zone fetching up to 3 times with exponential backoff
-                for attempt in 1...3 {
-                    do {
-                        allZones = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[CKRecordZone], Error>) in
-                            container.privateCloudDatabase.fetchAllRecordZones { zones, error in
-                                if let error = error {
-                                    continuation.resume(throwing: error)
-                                } else if let zones = zones {
-                                    continuation.resume(returning: zones)
-                                } else {
-                                    continuation.resume(throwing: NSError(domain: "CloudKit", code: 0, userInfo: [NSLocalizedDescriptionKey: "No zones returned and no error"]))
-                                }
-                            }
-                        }
-                        break
-                    } catch {
-                        if attempt == 3 { throw error }
-                        try await Task.sleep(nanoseconds: UInt64(pow(2.0, Double(attempt)) * 500_000_000))
-                        print("Retrying zone fetch, attempt \(attempt + 1)...")
-                    }
-                }
-
-                // Filter zones to only those that likely belong to the current Cloudflare zoneId.
-                // We deliberately avoid deleting the _defaultZone and we only proceed if a zone's name
-                // contains the Cloudflare zoneId fragment. This is a conservative heuristic to avoid
-                // accidentally removing unrelated users' data.
-                let candidateZones = allZones.filter { zone in
-                    let name = zone.zoneID.zoneName
-                    return name != "_defaultZone" && name.contains(targetZoneFragment)
-                }
-
-                if candidateZones.isEmpty {
-                    print("No matching iCloud record zones found for zoneId '\(targetZoneFragment)'. Skipping deletion.")
-                    await MainActor.run { isLoading = false }
-                    return
-                }
-
-                var hadDeletionFailures = false
-                var zoneDeletionErrors: [Error] = []
-
-                for zone in candidateZones {
-                    let zoneID = zone.zoneID
-                    var zoneDeleted = false
-                    for attempt in 1...3 {
-                        do {
-                            try await database.deleteRecordZone(withID: zoneID)
-                            zoneDeleted = true
-                            print("Successfully deleted zone: \(zoneID.zoneName)")
-                            break
-                        } catch let zoneError as NSError {
-                            if zoneError.code == CKError.unknownItem.rawValue {
-                                print("Zone \(zoneID.zoneName) doesn't exist or was already deleted")
-                                zoneDeleted = true
-                                break
-                            }
-
-                            if zoneError.code == CKError.serviceUnavailable.rawValue ||
-                               zoneError.code == CKError.networkFailure.rawValue ||
-                               zoneError.code == CKError.networkUnavailable.rawValue ||
-                               zoneError.code == CKError.requestRateLimited.rawValue {
-                                if attempt < 3 {
-                                    let delay = UInt64(pow(2.0, Double(attempt)) * 1_000_000_000)
-                                    try await Task.sleep(nanoseconds: delay)
-                                    print("Retrying zone deletion, attempt \(attempt + 1)...")
-                                    continue
-                                }
-                            }
-
-                            if attempt == 3 {
-                                hadDeletionFailures = true
-                                zoneDeletionErrors.append(zoneError)
-                                print("Failed to delete zone \(zoneID.zoneName) after 3 attempts: \(zoneError.localizedDescription)")
-                            }
-                        }
-                    }
-
-                    if !zoneDeleted { hadDeletionFailures = true }
-                }
-
-                await MainActor.run {
-                    if hadDeletionFailures {
-                        print("⚠️ iCloud sync disabled, but some data couldn't be deleted from iCloud for zoneId: \(targetZoneFragment).")
-                        if let firstError = zoneDeletionErrors.first {
-                            print("Error detail: \(firstError.localizedDescription)")
-                        }
-                    } else {
-                        print("✅ iCloud sync disabled. Selected zone data successfully removed from iCloud for zoneId: \(targetZoneFragment).")
-                    }
-
-                    isLoading = false
-                }
+                let database = PrivateCloudKitAliasDatabase(database: CKContainer.default().privateCloudDatabase)
+                let count = try await CloudKitAliasDeletionService(database: database)
+                    .deleteAliases(for: targetZoneID)
+                iCloudDeletionMessage = count == 0
+                    ? "No saved alias data was found in iCloud for this domain."
+                    : "Removed \(count) alias record\(count == 1 ? "" : "s") from iCloud. Your aliases on this device and your Cloudflare routing rules are kept."
+                showICloudDeletionSuccess = true
             } catch {
-                print("Error managing iCloud data: \(error.localizedDescription)")
-                await MainActor.run {
-                    iCloudSyncEnabled = false
-                    isLoading = false
-                }
+                iCloudDeletionError = error
+                showICloudDeletionError = true
             }
         }
     }
-    
-    
-    // Computed view for complex settings section to help type-checking
-    private var settingsSection: some View {
-        SettingsSectionView(
-            defaultZoneId: $defaultZoneId,
-            defaultDomain: $defaultDomain,
-            selectedDefaultAddress: $selectedDefaultAddress,
-            showWebsites: $showWebsites,
-            showWebsiteLogo: $showWebsiteLogo,
-            iCloudSyncEnabled: $iCloudSyncEnabled,
-            showAnalytics: $showAnalytics,
-            isLoading: isLoading,
-            showDeleteICloudDataConfirmation: $showDeleteICloudDataConfirmation,
-            sortedForwardingAddresses: sortedForwardingAddresses,
-            toggleICloudSync: toggleICloudSync
-        )
-    }
-    
-    // (Removed debug/testing helper functions related to CloudKit testing and diagnostics)
-    
+
     // Isolate the complex List subtree to help the type-checker
     private var listContent: AnyView {
         AnyView(
         SettingsListContentView(
             additionalZones: additionalZones,
             primaryEntryCount: entryCount(for: primaryZoneId),
-            zoneToRemove: $zoneToRemove,
-            showRemoveZoneAlert: $showRemoveZoneAlert,
             showAddZoneSheet: $showAddZoneSheet,
-            zoneToEditToken: $zoneToEditToken,
-            zoneToAddToken: $zoneToAddToken,
             defaultZoneId: $defaultZoneId,
             defaultDomain: $defaultDomain,
             selectedDefaultAddress: $selectedDefaultAddress,
@@ -472,15 +510,16 @@ struct SettingsView: View {
             showWebsiteLogo: $showWebsiteLogo,
             iCloudSyncEnabled: $iCloudSyncEnabled,
             showAnalytics: $showAnalytics,
-            isLoading: isLoading,
+            isLoading: isLoading || isDeletingICloudData,
             showDeleteICloudDataConfirmation: $showDeleteICloudDataConfirmation,
             sortedForwardingAddresses: sortedForwardingAddresses,
             toggleICloudSync: { (enabled: Bool) -> Void in toggleICloudSync(enabled) },
             exportToCSV: { () -> Void in exportToCSV() },
             showCSVImporter: { () -> Void in showCSVImporter() },
             logout: { () -> Void in showLogoutAlert = true },
+            removeZone: { (zone: CloudflareClient.CloudflareZone) -> Void in removeZone(zone) },
             entryCount: { (zoneId: String) -> Int in entryCount(for: zoneId) }
-        ))
+        ).disabled(isDeletingICloudData))
     }
     
     private var themeColorScheme: ColorScheme? {
@@ -500,6 +539,14 @@ struct SettingsView: View {
             v4
         }
         .preferredColorScheme(themeColorScheme)
+        .interactiveDismissDisabled(isDeletingICloudData)
+        .overlay {
+            if isDeletingICloudData {
+                ProgressView("Deleting iCloud Data…")
+                    .padding()
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
     }
 
     // MARK: - Type-erased modifier steps to ease type checking
@@ -509,7 +556,7 @@ struct SettingsView: View {
                 .navigationTitle("Settings")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
+                    ToolbarItem(placement: .cancellationAction) {
                         Button {
                             dismiss()
                         } label: {
@@ -517,6 +564,7 @@ struct SettingsView: View {
                                 .fontWeight(.medium)
                         }
                         .tint(.primary)
+                        .disabled(isDeletingICloudData)
                     }
                 }
         )
@@ -534,33 +582,11 @@ struct SettingsView: View {
                         dismiss()
                     }
                 } message: {
-                    Text("This will clear all local data and you'll need to sign in again.")
-                }
-                .alert("Remove Zone?", isPresented: $showRemoveZoneAlert) {
-                    Button("Cancel", role: .cancel) { zoneToRemove = nil }
-                    Button("Remove", role: .destructive) {
-                        guard let z = zoneToRemove else { return }
-                        let targetZoneId = z.zoneId.trimmingCharacters(in: .whitespacesAndNewlines)
-                        for alias in emailAliases where alias.zoneId == targetZoneId { alias.isLoggedOut = true }
-                        try? modelContext.save()
-                        cloudflareClient.removeZone(zoneId: targetZoneId)
-                        if defaultZoneId == targetZoneId { defaultZoneId = cloudflareClient.zoneId }
-                        
-                        // Clear domain filter if it was filtering on a domain from the removed zone
-                        let ud = UserDefaults.standard
-                        if let filterDomain = ud.string(forKey: "EmailListView.domainFilterDomain") {
-                            // Check if the filtered domain belongs to the removed zone
-                            if z.domainName.lowercased() == filterDomain.lowercased() || 
-                               z.subdomains.contains(where: { $0.lowercased() == filterDomain.lowercased() }) {
-                                ud.set("all", forKey: "EmailListView.domainFilterType")
-                                ud.removeObject(forKey: "EmailListView.domainFilterDomain")
-                            }
-                        }
-                        zoneToRemove = nil
+                    if iCloudSyncEnabled {
+                        Text("Your Cloudflare API tokens will be removed from this device. Your alias data (notes, websites, dates) is kept locally unless you delete the app.")
+                    } else {
+                        Text("Your API tokens will be removed from this device. Your alias data (notes, websites, dates) is kept locally and will reappear when you sign back in. Note: iCloud sync is off — if you uninstall the app before signing back in, this data will be permanently lost.")
                     }
-                } message: {
-                    let name = zoneToRemove?.domainName.isEmpty == false ? zoneToRemove!.domainName : (zoneToRemove?.zoneId ?? "this zone")
-                    Text("This will remove \(name) from this device. Your Cloudflare configuration and iCloud data will remain intact.")
                 }
                 .alert("Import Error", isPresented: $showImportError, presenting: importError) { _ in
                     Button("OK", role: .cancel) { }
@@ -589,7 +615,7 @@ struct SettingsView: View {
                         pendingImportURL = url
                         showImportConfirmation = true
                     case .failure(let error):
-                        print("File import error: \(error)")
+                        debugLog("File import error: \(error)")
                         importError = error
                         showImportError = true
                     }
@@ -605,28 +631,34 @@ struct SettingsView: View {
                 .fileExporter(
                     isPresented: $showExportDialog,
                     document: CSVDocument(
-                        url: FileManager.default.temporaryDirectory.appendingPathComponent("ghostmail_backup.csv")
+                        url: exportURL ?? FileManager.default.temporaryDirectory.appendingPathComponent("ghostmail_backup.csv")
                     ),
                     contentType: UTType.commaSeparatedText,
                     defaultFilename: "ghostmail_backup.csv"
-                ) { _ in }
-                .alert("Disable iCloud Sync?", isPresented: $showDisableSyncConfirmation) {
-                    Button("Cancel", role: .cancel) { iCloudSyncEnabled = true }
-                    Button("Disable", role: .destructive) { disableICloudSync() }
-                } message: {
-                    Text("This will stop syncing data to iCloud and remove all existing Ghostmail data from your iCloud account for zone \(cloudflareClient.zoneId).")
+                ) { _ in
+                    cleanupExportFile()
                 }
                 .alert("Delete iCloud Data?", isPresented: $showDeleteICloudDataConfirmation) {
                     Button("Cancel", role: .cancel) { }
-                    Button("Delete", role: .destructive) { disableICloudSync() }
+                    Button("Delete", role: .destructive) { deleteICloudData() }
                 } message: {
-                    Text("This will permanently delete all Ghostmail data from your iCloud account for zone \(cloudflareClient.zoneId). This action cannot be undone.")
+                    Text("This will permanently delete the saved alias data in iCloud for zone \(cloudflareClient.zoneId). Other devices with iCloud sync enabled will receive these deletions. Your aliases on this device and your Cloudflare routing rules are kept.")
+                }
+                .alert("iCloud Deletion Failed", isPresented: $showICloudDeletionError, presenting: iCloudDeletionError) { _ in
+                    Button("OK", role: .cancel) { }
+                } message: { error in
+                    Text("Some iCloud data may remain. \(error.localizedDescription)")
+                }
+                .alert("iCloud Deletion Complete", isPresented: $showICloudDeletionSuccess) {
+                    Button("OK", role: .cancel) { }
+                } message: {
+                    Text(iCloudDeletionMessage)
                 }
                 .alert("Restart Required", isPresented: $showRestartAlert) {
                     Button("Restart Now") { restartApp() }
                     Button("Later", role: .cancel) { }
                 } message: {
-                    Text("To properly enable iCloud sync, the app needs to restart. Would you like to restart now?")
+                    Text("To apply the iCloud sync change, the app needs to restart. Would you like to restart now?")
                 }
                 .sheet(isPresented: $showAddZoneSheet) {
                     NavigationStack {
@@ -639,12 +671,6 @@ struct SettingsView: View {
                                 }
                             }
                     }
-                }
-                .sheet(item: $zoneToEditToken) { zone in
-                    EditZoneTokenSheet(zone: zone)
-                }
-                .sheet(item: $zoneToAddToken) { zone in
-                    AddZoneTokenSheet(zone: zone)
                 }
         )
     }
@@ -666,7 +692,7 @@ struct SettingsView: View {
                             }
                             isLoading = false
                         } catch {
-                            print("Error fetching addresses: \(error)")
+                            debugLog("Error fetching addresses: \(error)")
                             isLoading = false
                         }
                     }
@@ -718,21 +744,13 @@ struct CSVDocument: FileDocument {
     }
 }
 
-// Duplicate ZoneCard removed
-
-// ZoneCard removed; using native Section groupings
-
 // A compact subview to isolate the complex List tree and help the type-checker
 private struct SettingsListContentView: View {
     @EnvironmentObject private var cloudflareClient: CloudflareClient
 
     let additionalZones: [CloudflareClient.CloudflareZone]
     let primaryEntryCount: Int
-    @Binding var zoneToRemove: CloudflareClient.CloudflareZone?
-    @Binding var showRemoveZoneAlert: Bool
     @Binding var showAddZoneSheet: Bool
-    @Binding var zoneToEditToken: CloudflareClient.CloudflareZone?
-    @Binding var zoneToAddToken: CloudflareClient.CloudflareZone?
 
     // Settings section bindings/props
     @Binding var defaultZoneId: String
@@ -751,6 +769,7 @@ private struct SettingsListContentView: View {
     let exportToCSV: () -> Void
     let showCSVImporter: () -> Void
     let logout: () -> Void
+    let removeZone: (CloudflareClient.CloudflareZone) -> Void
 
     // Utilities
     let entryCount: (String) -> Int
@@ -769,11 +788,8 @@ private struct SettingsListContentView: View {
             
             // New unified domain list section
             DomainListSectionView(
-                zoneToRemove: $zoneToRemove,
-                showRemoveZoneAlert: $showRemoveZoneAlert,
-                zoneToEditToken: $zoneToEditToken,
-                zoneToAddToken: $zoneToAddToken,
                 showAddZoneSheet: $showAddZoneSheet,
+                removeZone: removeZone,
                 entryCount: entryCount
             )
 
@@ -940,13 +956,13 @@ private struct CloudflareAccountSectionView: View {
                     .foregroundStyle(.secondary)
                     .onLongPressGesture(minimumDuration: 0.5) {
                         if !cloudflareClient.accountId.isEmpty {
-                            UIPasteboard.general.string = cloudflareClient.accountId
+                            Pasteboard.copySensitive(cloudflareClient.accountId)
                             let g = UIImpactFeedbackGenerator(style: .light); g.impactOccurred()
                         }
                     }
                     .contextMenu {
                         Button {
-                            UIPasteboard.general.string = cloudflareClient.accountId
+                            Pasteboard.copySensitive(cloudflareClient.accountId)
                             let g = UIImpactFeedbackGenerator(style: .light); g.impactOccurred()
                         } label: {
                             Text("Copy Account ID")
@@ -968,11 +984,8 @@ private struct DomainListSectionView: View {
     @EnvironmentObject private var cloudflareClient: CloudflareClient
     @Query(sort: \EmailAlias.emailAddress) private var emailAliases: [EmailAlias]
     
-    @Binding var zoneToRemove: CloudflareClient.CloudflareZone?
-    @Binding var showRemoveZoneAlert: Bool
-    @Binding var zoneToEditToken: CloudflareClient.CloudflareZone?
-    @Binding var zoneToAddToken: CloudflareClient.CloudflareZone?
     @Binding var showAddZoneSheet: Bool
+    let removeZone: (CloudflareClient.CloudflareZone) -> Void
     let entryCount: (String) -> Int
     
     private func domainName(for zone: CloudflareClient.CloudflareZone) -> String {
@@ -993,10 +1006,7 @@ private struct DomainListSectionView: View {
                 NavigationLink {
                     ZoneDetailView(
                         zone: zone,
-                        zoneToRemove: $zoneToRemove,
-                        showRemoveZoneAlert: $showRemoveZoneAlert,
-                        zoneToEditToken: $zoneToEditToken,
-                        zoneToAddToken: $zoneToAddToken
+                        removeZone: removeZone
                     )
                 } label: {
                     HStack {
@@ -1068,7 +1078,7 @@ private struct CatchAllStatusRow: View {
                     set: { newValue in
                         // Guard against re-triggering during update
                         guard !isUpdating && !showCatchAllOptions else { return }
-                        print("📧 CatchAllStatusRow toggle changed to: \(newValue)")
+                        debugLog("📧 CatchAllStatusRow toggle changed to: \(newValue)")
                         if newValue {
                             showCatchAllOptions = true
                         } else {
@@ -1137,9 +1147,9 @@ private struct CatchAllStatusRow: View {
             }
         } catch let error as NSError where error.domain == NSURLErrorDomain && error.code == -999 {
             // Request was cancelled (likely due to view update), ignore silently
-            print("📧 Catch-all status request cancelled for zone \(zone.zoneId)")
+            debugLog("📧 Catch-all status request cancelled for zone \(zone.zoneId)")
         } catch {
-            print("Failed to fetch catch-all status for zone \(zone.zoneId): \(error)")
+            debugLog("Failed to fetch catch-all status for zone \(zone.zoneId): \(error)")
             await MainActor.run {
                 catchAllStatus = nil
             }
@@ -1147,7 +1157,7 @@ private struct CatchAllStatusRow: View {
     }
     
     private func updateCatchAll(enabled: Bool, action: String = "drop", forwardTo: [String] = []) async {
-        print("📧 CatchAllStatusRow.updateCatchAll called: enabled=\(enabled), action=\(action), forwardTo=\(forwardTo)")
+        debugLog("📧 CatchAllStatusRow.updateCatchAll called: enabled=\(enabled), action=\(action), forwardTo=\(forwardTo)")
         isUpdating = true
         defer { isUpdating = false }
         
@@ -1158,11 +1168,11 @@ private struct CatchAllStatusRow: View {
                 action: action,
                 forwardTo: forwardTo
             )
-            print("📧 CatchAllStatusRow.updateCatchAll succeeded")
+            debugLog("📧 CatchAllStatusRow.updateCatchAll succeeded")
             // Refresh the status
             await loadCatchAllStatus()
         } catch {
-            print("📧 CatchAllStatusRow.updateCatchAll failed: \(error)")
+            debugLog("📧 CatchAllStatusRow.updateCatchAll failed: \(error)")
             await MainActor.run {
                 errorMessage = error.localizedDescription
                 showError = true
@@ -1218,7 +1228,7 @@ private struct SettingsSectionView: View {
     let sortedForwardingAddresses: [String]
     let toggleICloudSync: (Bool) -> Void
     @AppStorage("themePreference") private var themePreferenceRaw: String = ThemePreference.auto.rawValue
-    
+
     private var themePreference: ThemePreference {
         ThemePreference(rawValue: themePreferenceRaw) ?? .auto
     }
@@ -1313,7 +1323,7 @@ private struct SettingsSectionView: View {
 
             Toggle("Show Website Logo", isOn: $showWebsiteLogo)
                 .tint(.accentColor)
-            
+
             Toggle("Sync Metadata to iCloud", isOn: $iCloudSyncEnabled)
                 .tint(.accentColor)
                 .onChange(of: iCloudSyncEnabled) { oldValue, newValue in
@@ -1337,6 +1347,7 @@ private struct SettingsSectionView: View {
                 } label: {
                     Label("Delete iCloud Data", systemImage: "trash")
                 }
+                .disabled(isLoading)
             }
         } header: {
             Text("Settings")
@@ -1395,7 +1406,9 @@ private struct SendLogsSectionView: View {
             Button {
                 let text = LogBuffer.shared.dumpText()
                 let logText = text.isEmpty ? "(No recent logs)" : text
-                UIPasteboard.general.string = logText
+                // Logs may include masked-but-still-identifying URL paths, error
+                // bodies, etc. Use the auto-expiring sensitive copy.
+                Pasteboard.copySensitive(logText)
                 
                 // Haptic feedback
                 let impactFeedback = UIImpactFeedbackGenerator(style: .light)
@@ -1439,272 +1452,3 @@ private struct StatisticsSectionView: View {
     }
 }
 
-/// Sheet for adding an API token to a zone that's missing one (e.g., after iCloud restore)
-private struct AddZoneTokenSheet: View {
-    @EnvironmentObject private var cloudflareClient: CloudflareClient
-    let zone: CloudflareClient.CloudflareZone
-    
-    @State private var apiToken = ""
-    @State private var isLoading = false
-    @State private var errorMessage = ""
-    @State private var showError = false
-    @Environment(\.dismiss) private var dismiss
-    
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Add API Token")
-                            .font(.system(.headline, design: .rounded))
-                        Text("Enter the Cloudflare API token for this zone to enable syncing.")
-                            .font(.system(.subheadline, design: .rounded))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 4)
-                }
-                
-                Section {
-                    HStack {
-                        Text("Domain")
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(zone.domainName.isEmpty ? "Unknown" : zone.domainName)
-                            .font(.system(.body, design: .rounded))
-                    }
-                    
-                    HStack {
-                        Text("Zone ID")
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("\(zone.zoneId.prefix(6))...\(zone.zoneId.suffix(4))")
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                
-                Section {
-                    SecureField("API Token", text: $apiToken)
-                        .textContentType(.password)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                } footer: {
-                    Text("Create a token in Cloudflare with Email Routing permissions")
-                        .font(.system(.caption, design: .rounded))
-                }
-                
-                Section {
-                    Button {
-                        saveToken()
-                    } label: {
-                        HStack {
-                            Spacer()
-                            if isLoading {
-                                ProgressView()
-                            } else {
-                                Text("Save Token")
-                                    .font(.system(.body, design: .rounded, weight: .semibold))
-                            }
-                            Spacer()
-                        }
-                    }
-                    .disabled(apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading)
-                }
-            }
-            .navigationTitle(zone.domainName.isEmpty ? "Add Token" : zone.domainName)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        dismiss()
-                    }
-                }
-            }
-            .alert("Error", isPresented: $showError) {
-                Button("OK", role: .cancel) { }
-            } message: {
-                Text(errorMessage)
-            }
-        }
-    }
-    
-    private func saveToken() {
-        isLoading = true
-        
-        Task {
-            do {
-                try await cloudflareClient.updateZoneToken(
-                    zoneId: zone.zoneId,
-                    apiToken: apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
-                )
-                
-                // Check and auto-enable analytics if this zone's API has permission
-                await cloudflareClient.checkAndEnableAnalyticsIfPermitted()
-                
-                await MainActor.run {
-                    isLoading = false
-                    dismiss()
-                }
-            } catch {
-                await MainActor.run {
-                    isLoading = false
-                    errorMessage = error.localizedDescription
-                    showError = true
-                }
-            }
-        }
-    }
-}
-
-/// Sheet for editing an existing API token for a zone
-private struct EditZoneTokenSheet: View {
-    @EnvironmentObject private var cloudflareClient: CloudflareClient
-    let zone: CloudflareClient.CloudflareZone
-    
-    @State private var apiToken = ""
-    @State private var isLoading = false
-    @State private var errorMessage = ""
-    @State private var showError = false
-    @State private var showSuccessToast = false
-    @Environment(\.dismiss) private var dismiss
-    
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "key.fill")
-                                .foregroundStyle(Color.accentColor)
-                            Text("Update API Token")
-                                .font(.system(.headline, design: .rounded))
-                        }
-                        Text("Enter a new Cloudflare API token for this zone. The previous token will be replaced.")
-                            .font(.system(.subheadline, design: .rounded))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 4)
-                }
-                
-                Section {
-                    HStack {
-                        Text("Domain")
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(zone.domainName.isEmpty ? "Unknown" : zone.domainName)
-                            .font(.system(.body, design: .rounded))
-                    }
-                    
-                    HStack {
-                        Text("Zone ID")
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("\(zone.zoneId.prefix(6))...\(zone.zoneId.suffix(4))")
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-                } header: {
-                    Text("Zone Info")
-                }
-                
-                Section {
-                    SecureField("New API Token", text: $apiToken)
-                        .textContentType(.password)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                } header: {
-                    Text("New Token")
-                } footer: {
-                    Text("Create a token in Cloudflare Dashboard → API Tokens with Email Routing edit permissions")
-                        .font(.system(.caption, design: .rounded))
-                }
-                
-                Section {
-                    Button {
-                        updateToken()
-                    } label: {
-                        HStack {
-                            Spacer()
-                            if isLoading {
-                                ProgressView()
-                            } else {
-                                Text("Update Token")
-                                    .font(.system(.body, design: .rounded, weight: .semibold))
-                            }
-                            Spacer()
-                        }
-                    }
-                    .disabled(apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading)
-                }
-            }
-            .navigationTitle(zone.domainName.isEmpty ? "Edit Token" : zone.domainName)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        dismiss()
-                    }
-                }
-            }
-            .alert("Error", isPresented: $showError) {
-                Button("OK", role: .cancel) { }
-            } message: {
-                Text(errorMessage)
-            }
-            .overlay(
-                Group {
-                    if showSuccessToast {
-                        VStack {
-                            Spacer()
-                            HStack(spacing: 8) {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(.green)
-                                Text("Token Updated")
-                                    .font(.system(.subheadline, design: .rounded, weight: .medium))
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                            .background(.ultraThinMaterial)
-                            .clipShape(Capsule())
-                            .padding(.bottom, 32)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                        }
-                    }
-                }
-                .animation(.easeInOut(duration: 0.3), value: showSuccessToast)
-            )
-        }
-    }
-    
-    private func updateToken() {
-        isLoading = true
-        
-        Task {
-            do {
-                try await cloudflareClient.updateZoneToken(
-                    zoneId: zone.zoneId,
-                    apiToken: apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
-                )
-                
-                // Check and auto-enable analytics if this zone's API has permission
-                await cloudflareClient.checkAndEnableAnalyticsIfPermitted()
-                
-                await MainActor.run {
-                    isLoading = false
-                    showSuccessToast = true
-                    
-                    // Dismiss after a short delay to show success
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                        dismiss()
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    isLoading = false
-                    errorMessage = error.localizedDescription
-                    showError = true
-                }
-            }
-        }
-    }
-}

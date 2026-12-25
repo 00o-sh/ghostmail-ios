@@ -14,7 +14,7 @@ extension Notification.Name {
 /// - If cache is stale (>24 hours), it's still shown but fresh data is fetched in background
 /// - Manual refresh always bypasses cache to get latest data
 /// - No background operations or scheduled updates needed
-class StatisticsCache {
+final class StatisticsCache: @unchecked Sendable {
     static let shared = StatisticsCache()
     
     private let timestampKey = "EmailStatisticsCacheTimestamp"
@@ -33,20 +33,26 @@ class StatisticsCache {
     /// Save statistics to cache with current timestamp
     func save(_ statistics: [EmailStatistic]) {
         guard let fileURL = cacheFileURL else {
+            #if DEBUG
             print("Failed to get cache file URL")
+            #endif
             return
         }
         
         do {
             let encoder = JSONEncoder()
             let data = try encoder.encode(statistics.map { CachedStatistic(from: $0) })
-            try data.write(to: fileURL, options: .atomic)
+            // `.completeFileProtection` (NSFileProtectionComplete) keeps the
+            // cached email metadata encrypted whenever the device is locked.
+            try data.write(to: fileURL, options: [.atomic, .completeFileProtection])
             UserDefaults.standard.set(Date(), forKey: timestampKey)
             
             // Post notification to inform listeners that cache has been updated
             NotificationCenter.default.post(name: .statisticsCacheUpdated, object: nil)
         } catch {
+            #if DEBUG
             print("Failed to cache statistics: \(error)")
+            #endif
         }
     }
     
@@ -69,9 +75,19 @@ class StatisticsCache {
             
             return (statistics, isStale)
         } catch {
+            #if DEBUG
             print("Failed to load cached statistics: \(error)")
+            #endif
             return nil
         }
+    }
+    
+    /// Load cached statistics off the main actor. The cache can be large enough
+    /// that synchronous file I/O + JSON decoding visibly stalls navigation.
+    func loadAsync() async -> (statistics: [EmailStatistic], isStale: Bool)? {
+        await Task.detached(priority: .userInitiated) {
+            self.load()
+        }.value
     }
     
     /// Get statistics for a specific email address from cache
